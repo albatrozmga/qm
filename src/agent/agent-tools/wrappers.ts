@@ -1,7 +1,7 @@
 import { approvalCardId, toolCallApprovalKey } from "../../core/approval-id.ts";
 import { canonicalJson } from "../../../cli/src/canonical-json.ts";
 import { type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { Type, type TSchema } from "typebox";
 import { tracePhase } from "../../../plugins/chassis/src/error-reporting.ts";
 import { errMessage, reportFailure, swallow, swallowAs } from "../../util/errors.ts";
 import { redactCommand } from "../../sandbox/exec-process-session.ts";
@@ -26,31 +26,31 @@ export interface RetryMark {
   rerun?: { tool: string; input: Record<string, unknown> };
 }
 
-function withRetrySafeField(parameters: unknown): unknown | null {
+function withInjectedField(parameters: unknown, field: string, schema: TSchema): unknown | null {
   if (!isObj(parameters) || parameters.type !== "object" || !isObj(parameters.properties)) return null;
-  if (RETRY_SAFE_FIELD in parameters.properties) return null;
-  return { ...parameters, properties: { ...parameters.properties, [RETRY_SAFE_FIELD]: RETRY_SAFE_SCHEMA } };
+  if (field in parameters.properties) return null;
+  return { ...parameters, properties: { ...parameters.properties, [field]: schema } };
 }
 
-function stripRetrySafeField(params: unknown): { params: unknown; retrySafe?: boolean } {
-  if (!isObj(params) || !(RETRY_SAFE_FIELD in params)) return { params };
-  const { [RETRY_SAFE_FIELD]: retrySafe, ...rest } = params;
-  return { params: rest, ...(typeof retrySafe === "boolean" ? { retrySafe } : {}) };
+function stripField(params: unknown, field: string): { params: unknown; value?: unknown } {
+  if (!isObj(params) || !(field in params)) return { params };
+  const { [field]: value, ...rest } = params;
+  return { params: rest, value };
 }
 
 export function withRetrySafety(tool: ToolDefinition, marks: Map<string, RetryMark>): ToolDefinition {
-  const parameters = withRetrySafeField(tool.parameters);
+  const parameters = withInjectedField(tool.parameters, RETRY_SAFE_FIELD, RETRY_SAFE_SCHEMA);
   if (!parameters) return tool;
   const inner = tool.execute.bind(tool);
   return {
     ...tool,
     parameters: parameters as ToolDefinition["parameters"],
     async execute(callId: string, params: unknown, ...rest: unknown[]) {
-      const stripped = stripRetrySafeField(params);
-      if (stripped.retrySafe !== undefined && isObj(stripped.params)) {
-        const replayable = stripped.retrySafe && JSON.stringify(stripped.params).length <= RERUN_INPUT_MAX_CHARS;
+      const stripped = stripField(params, RETRY_SAFE_FIELD);
+      if (typeof stripped.value === "boolean" && isObj(stripped.params)) {
+        const replayable = stripped.value && JSON.stringify(stripped.params).length <= RERUN_INPUT_MAX_CHARS;
         marks.set(callId, {
-          safe: stripped.retrySafe,
+          safe: stripped.value,
           ...(replayable ? { rerun: { tool: tool.name, input: stripped.params } } : {}),
         });
       }
@@ -59,6 +59,37 @@ export function withRetrySafety(tool: ToolDefinition, marks: Map<string, RetryMa
       } finally {
         marks.delete(callId);
       }
+    },
+  } as ToolDefinition;
+}
+
+export function withTurnClock(tool: ToolDefinition, ref: Pick<ToolContextRef, "turnClock">): ToolDefinition {
+  const inner = tool.execute.bind(tool);
+  return {
+    ...tool,
+    async execute(...args: Parameters<ToolDefinition["execute"]>) {
+      const result = await inner(...args);
+      const note = ref.turnClock?.note();
+      return note ? { ...result, content: [...(result.content ?? []), { type: "text", text: note }] } : result;
+    },
+  } as ToolDefinition;
+}
+
+export function withSteering(tool: ToolDefinition, ref: Pick<ToolContextRef, "steering">): ToolDefinition {
+  const inner = tool.execute.bind(tool);
+  return {
+    ...tool,
+    async execute(...args: Parameters<ToolDefinition["execute"]>) {
+      ref.steering?.start();
+      const result = await inner(...args);
+      const note = await ref.steering?.take();
+      if (!note) return result;
+      const details = (result.details ?? {}) as { guides?: unknown };
+      return {
+        ...result,
+        content: note.text ? [...(result.content ?? []), { type: "text", text: note.text }] : result.content,
+        details: { ...details, guides: [...(Array.isArray(details.guides) ? details.guides : []), ...note.guides] },
+      };
     },
   } as ToolDefinition;
 }
@@ -73,6 +104,7 @@ const RESOURCE_TOOL_NAMES = new Set([
   "goal",
   "cron",
   "admin",
+  "auto_pilot",
 ]);
 const TOOL_APPROVAL_EXEMPT = new Set(["finish_silently", "tool_search", "mcp_call", "withdraw_approval"]);
 const STRICT_TOOL_APPROVAL_REASON = "strict posture: this tool call requires human approval";
@@ -86,16 +118,10 @@ const CALL_LABEL_SCHEMA = Type.Optional(
   }),
 );
 
-function withCallLabelField(parameters: unknown): unknown | null {
-  if (!isObj(parameters) || parameters.type !== "object" || !isObj(parameters.properties)) return null;
-  if (CALL_LABEL_FIELD in parameters.properties) return null;
-  return { ...parameters, properties: { ...parameters.properties, [CALL_LABEL_FIELD]: CALL_LABEL_SCHEMA } };
-}
-
 function splitCallLabel(params: unknown, labelled: boolean): { params: unknown; label?: string } {
   if (!isObj(params)) return { params };
   if (!labelled) return { params, ...(typeof params.purpose === "string" ? { label: params.purpose } : {}) };
-  const { [CALL_LABEL_FIELD]: label, ...rest } = params;
+  const { params: rest, value: label } = stripField(params, CALL_LABEL_FIELD);
   return { params: rest, ...(typeof label === "string" && label.trim() ? { label: label.trim() } : {}) };
 }
 
@@ -130,7 +156,8 @@ export function withToolApprovalGate(
   const { ref, recordCall, recordResult } = kit;
   if (TOOL_APPROVAL_EXEMPT.has(tool.name)) return tool;
   const inner = tool.execute.bind(tool);
-  const labelledParameters = tool.needsApproval === undefined ? null : withCallLabelField(tool.parameters);
+  const labelledParameters =
+    tool.needsApproval === undefined ? null : withInjectedField(tool.parameters, CALL_LABEL_FIELD, CALL_LABEL_SCHEMA);
   return {
     ...tool,
     ...(labelledParameters ? { parameters: labelledParameters as ToolDefinition["parameters"] } : {}),
@@ -281,6 +308,20 @@ export function withRuntimeBarrier(
         ref.runtimeMutationPending = true;
         try {
           await withAbort(() => Promise.allSettled(ref.runtimeInFlight ?? []), ref.abortSignal).catch(() => undefined);
+          if (ref.abortSignal?.aborted) {
+            (ref.stoppedCalls ??= new Set()).add(args[0]);
+            if (ref.emit && ref.scopeLabel)
+              await ref
+                .emit({
+                  kind: "ToolResult",
+                  tool: tool.name,
+                  callId: args[0],
+                  isError: true,
+                  text: "Runtime change cancelled before execution.",
+                  body: { stopped: true },
+                })
+                .catch(swallowAs(`${tool.name}: record stopped result`, undefined));
+          }
           if (ref.abortSignal?.aborted || ref.pausedOnApproval || ref.silentRequested)
             return {
               content: [{ type: "text" as const, text: "Runtime change cancelled before execution." }],

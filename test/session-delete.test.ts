@@ -52,7 +52,7 @@ test("não-participante não deleta (e não descobre que existe)", async () => {
   );
 });
 
-test("sessão de canal/grupo é recusada", async () => {
+test("sessão de canal/grupo não é encontrada para apagar", async () => {
   const { app } = freshApp();
   const outcome = await app.turn({
     surface: "test",
@@ -60,7 +60,7 @@ test("sessão de canal/grupo é recusada", async () => {
     conversation: { kind: "channel", threadRef: "ch:C1:t1", channelRef: "C1", audience: [{ externalId: "alice" }] },
     text: "num canal",
   });
-  assert.equal(await app.deleteSessionForViewer(ambientTenant(), outcome.sessionId!, "alice"), "forbidden");
+  assert.equal(await app.deleteSessionForViewer(ambientTenant(), outcome.sessionId!, "alice"), "not_found");
 });
 
 test("o chat do inbox e os de edição de app não podem ser apagados", async () => {

@@ -2286,6 +2286,8 @@ test("AWS source builds honor a per-service dockerfile override and stamp GIT_SH
       `core build uses the override: ${coreBuild}`,
     );
     assert.ok(coreBuild?.includes(`--build-arg GIT_SHA=${head}`), `core build stamps GIT_SHA: ${coreBuild}`);
+    assert.ok(!coreBuild?.includes("--build-context"), `no sandbox-providers/ adds no build context: ${coreBuild}`);
+    mkdirSync(join(dir, "sandbox-providers"));
     const dirtySource = join(dir, "dirty-source");
     mkdirSync(join(dirtySource, "deploy", "core"), { recursive: true });
     writeFileSync(join(dirtySource, "deploy", "core", "Dockerfile"), "FROM scratch\nLABEL service=core\n");
@@ -2312,6 +2314,10 @@ test("AWS source builds honor a per-service dockerfile override and stamp GIT_SH
     assert.ok(
       dirtyCoreBuild?.includes(`--build-arg GIT_SHA=${dirtyHead}-dirty`),
       `a dirty checkout stamps a distinct build sha so lame-duck supersession can tell it from the clean build: ${dirtyCoreBuild}`,
+    );
+    assert.ok(
+      dirtyCoreBuild?.includes(`--build-context sandbox-providers=${join(dir, "sandbox-providers")}`),
+      `a core source build carries the deployment's sandbox providers: ${dirtyCoreBuild}`,
     );
     const missingConfig: QmConfig = {
       ...layeredConfig,
@@ -4617,9 +4623,15 @@ test("AWS up requires a complete trusted baseline before a partial deployment", 
   const dockerBin = join(dir, "docker");
   writeFileSync(dockerBin, "#!/bin/sh\nexit 0\n");
   chmodSync(dockerBin, 0o755);
+  const planOut: string[] = [];
+  const log = console.log;
   const priorPath = process.env.PATH;
   process.env.PATH = `${dir}:${priorPath}`;
   try {
+    console.log = (...parts: unknown[]): void => void planOut.push(parts.join(" "));
+    await awsUp(multi, dir, { dryRun: true, only: ["core"], buildFrom: true });
+    assert.match(planOut.join("\n"), /source build[\s\S]*`qm up` \(or `npm run deploy --`\)[\s\S]*adding `--yes`/);
+    assert.doesNotMatch(planOut.join("\n"), /linear:|Re-run `qm up/);
     await awsUp(multi, dir, { yes: true, only: ["core"] });
     const after = JSON.parse(readFileSync(baseline.state, "utf8"));
     const currentId = after.dynamo["deployment/current"].manifestId.S;
@@ -4630,6 +4642,7 @@ test("AWS up requires a complete trusted baseline before a partial deployment", 
       linear: { kind: "configured", source: "ghcr.io/acme/linear:1" },
     });
   } finally {
+    console.log = log;
     process.env.PATH = priorPath;
     baseline.restore();
     rmSync(dir, { recursive: true, force: true });
@@ -4938,14 +4951,20 @@ test("AWS up preserves the staging tag when stable-label promotion fails", async
   writeFileSync(dockerBin, "#!/bin/sh\nexit 0\n");
   chmodSync(dockerBin, 0o755);
   const fake = statefulAws(dir, oneServiceConfig(), {}, { failPromotion: true });
+  const warnings: string[] = [];
+  const warnLog = console.warn;
   const priorPath = process.env.PATH;
   process.env.PATH = `${dir}:${priorPath}`;
+  console.warn = (...parts: unknown[]): void => void warnings.push(parts.join(" "));
   try {
     await awsUp(oneServiceConfig(), dir, { yes: true });
     const calls = readFileSync(fake.log, "utf8");
     assert.match(calls, /dynamodb transact-write-items/);
     assert.doesNotMatch(calls, /ecr batch-delete-image .*imageTag=qm-/);
+    assert.match(warnings.join("\n"), /tag release to [^\s]*qm-core@sha256:a{64}[\s\S]*qm-staging[\s\S]*repository/);
+    assert.doesNotMatch(warnings.join("\n"), /qm up|core:release/);
   } finally {
+    console.warn = warnLog;
     process.env.PATH = priorPath;
     fake.restore();
     rmSync(dir, { recursive: true, force: true });

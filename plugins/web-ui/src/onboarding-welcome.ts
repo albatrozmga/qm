@@ -1,3 +1,4 @@
+import { reportHandledError } from "./browser-errors";
 import { openDesktopBrowser } from "../../chassis/src/desktop-browser";
 import {
   isConnectionReturn,
@@ -8,7 +9,7 @@ import {
   type ConnectionAttempt,
   ACCOUNT_ID,
 } from "./connection-return";
-import { LitElement, html, nothing, type TemplateResult } from "lit";
+import { LitElement, html, nothing, type PropertyValues, type TemplateResult } from "lit";
 import { Check, TriangleAlert } from "lucide";
 import { icon } from "./icons";
 import { mountConnectionPicker, type ConnectionService } from "./connection-picker";
@@ -20,6 +21,7 @@ import { errMessage } from "../../chassis/src/errors.ts";
 interface ConnectedAccount {
   id: string;
   toolkit: string;
+  displayName?: string;
   missingScopes?: string[];
 }
 import type { Me } from "./shell-state";
@@ -44,15 +46,12 @@ import {
   type PickerState,
 } from "./connection-preview";
 
-const continuedAttempts = new Set<string>();
-
 const HARNESS = "QM, your agent harness.";
 
 export class OnboardingWelcome extends LitElement {
   static properties = {
     me: { attribute: false },
     onIdea: { attribute: false },
-    onConnected: { attribute: false },
     animateWelcome: { type: Boolean },
     setupOnly: { type: Boolean },
     widget: {},
@@ -69,12 +68,10 @@ export class OnboardingWelcome extends LitElement {
     connectionError: { state: true },
     workspaceConnected: { state: true },
     slackLinked: { state: true },
-    workspaceError: { state: true },
     about: { state: true },
   };
   declare me: Me | null;
   declare onIdea: ((prompt: string) => void) | undefined;
-  declare onConnected: ((name: string) => void) | undefined;
   declare animateWelcome: boolean;
   declare setupOnly: boolean;
   declare widget: "all" | "apps" | "slack" | "slack-account";
@@ -91,7 +88,7 @@ export class OnboardingWelcome extends LitElement {
   private connectionError = "";
   private workspaceConnected: boolean | null = null;
   private slackLinked = false;
-  private workspaceError = false;
+  private workspaceRetry: ReturnType<typeof setTimeout> | undefined;
   private realReturn: ConnectionAttempt | null = null;
   private connectionsController?: AbortController;
   private restoreScrollTop: number | null = null;
@@ -106,7 +103,7 @@ export class OnboardingWelcome extends LitElement {
   private consent: PreviewAttempt | null = null;
   private returned: PreviewAttempt | null = null;
   private pickerState: PickerState = { query: "" };
-  private retryService: PreviewAttempt["service"] | null = null;
+  private retryService: (PreviewAttempt["service"] & { replaces?: string }) | null = null;
   declare about: boolean;
   declare connectionOutcome: ConnectionOutcome;
   private controller?: AbortController;
@@ -151,11 +148,14 @@ export class OnboardingWelcome extends LitElement {
       const status = await response.json();
       this.workspaceConnected = status.workspaceInstalled === true;
       this.slackLinked = status.connected === true;
-      this.workspaceError = false;
-    } catch {
-      this.workspaceConnected = null;
-      this.workspaceError = true;
+    } catch (error) {
+      reportHandledError("slack_workspace_status", error);
+      if (this.isConnected) this.workspaceRetry = setTimeout(() => void this.refreshWorkspace(), 3000);
     }
+  }
+  protected updated(changed: PropertyValues): void {
+    const moved = changed.get("toolkit") && this.widget === "apps" && this.toolkit;
+    if (moved && !this.services.some((service) => service.id === this.toolkit)) void this.loadCatalog();
   }
   protected firstUpdated(): void {
     void this.refreshWorkspace();
@@ -174,7 +174,7 @@ export class OnboardingWelcome extends LitElement {
       if (attempt) {
         this.pickerState = { ...attempt.picker };
         this.restoreScrollTop = attempt.scrollTop;
-        this.retryService = attempt.service;
+        this.retryService = { ...attempt.service, replaces: attempt.replaces };
         this.connectionOutcome = returnUrl!.verified ? "" : "checking";
       } else this.connectionOutcome = "expired";
       const clean = new URL(location.href);
@@ -264,6 +264,7 @@ export class OnboardingWelcome extends LitElement {
   }
   disconnectedCallback(): void {
     super.disconnectedCallback();
+    clearTimeout(this.workspaceRetry);
     this.controller?.abort();
     this.connectionsController?.abort();
     window.removeEventListener("focus", this.refreshConnections);
@@ -321,13 +322,13 @@ export class OnboardingWelcome extends LitElement {
         };
         const stale = Boolean(account.missingScopes?.length);
         return html`<span class=${stale ? "stale" : ""}
-          >${icon(stale ? TriangleAlert : Check, 10)}${`${service.name} ${stale ? "needs new permissions" : "connected"}`}
+          >${icon(stale ? TriangleAlert : Check, 10)}${`${service.name}${account.displayName ? ` (${account.displayName})` : ""} ${stale ? "needs new permissions" : "connected"}`}
           ${
             account.id
               ? connectionActions(
                   service.name,
                   Boolean(this.authorizing || this.disconnecting),
-                  () => void this.authorize(service, account.id),
+                  stale ? () => void this.authorize(service, account.id) : undefined,
                   () => this.confirmDisconnect(account, service.name),
                 )
               : nothing
@@ -346,7 +347,8 @@ export class OnboardingWelcome extends LitElement {
     const stale = this.staleToolkits().has(service.id);
     const checked = this.preview || this.connectionsChecked;
     const problem = this.connectionError || this.authorizationError;
-    const connect = () => void this.authorize(service, sole?.id);
+    const retry = this.connectionOutcome === "failed" && this.retryService?.id === service.id;
+    const connect = () => void this.authorize(service, retry ? this.retryService!.replaces : sole?.id);
     let working = "";
     if (this.authorizing) working = `Opening ${service.name}…`;
     else if (this.disconnecting) working = "Disconnecting…";
@@ -361,6 +363,7 @@ export class OnboardingWelcome extends LitElement {
       connect,
       reconnect: sole && connect,
       disconnect: sole && (() => this.confirmDisconnect(sole, service.name)),
+      add: removable.length ? () => void this.authorize(service) : undefined,
       recheck:
         (!checked && problem) || (!this.preview && this.connectionOutcome === "failed")
           ? () => void this.loadConnections()
@@ -407,10 +410,6 @@ export class OnboardingWelcome extends LitElement {
           );
           if (replaced && !(await this.disconnect(replaced, attempt.service.name)))
             this.connectionError = `${attempt.service.name} is reconnected, but the old connection is still there. Disconnect it below.`;
-          if (attempt.service.id === this.toolkit && !continuedAttempts.has(attempt.state)) {
-            continuedAttempts.add(attempt.state);
-            this.onConnected?.(attempt.service.name);
-          }
         }
       }
       await this.updateComplete;
@@ -507,7 +506,12 @@ export class OnboardingWelcome extends LitElement {
       const response = await fetch(`${this.base}api/composio/authorize`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ toolkit: service.id, returnTo: location.pathname + location.search, state }),
+        body: JSON.stringify({
+          toolkit: service.id,
+          returnTo: location.pathname + location.search,
+          state,
+          ...(replaces ? { replaces } : {}),
+        }),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.message ?? "Could not open authorization. Please try again.");
@@ -545,7 +549,7 @@ export class OnboardingWelcome extends LitElement {
     );
     return html`<div class="welcome-hero welcome-beat" style="--welcome-delay:0ms">
         ${greeting ? html`<p>${greeting}</p>` : nothing}
-        <h1>Welcome to QM! <img src=${`${this.base}qm.png`} alt="" /></h1>
+        <h1>Meet QM, your AI coworker</h1>
         <p class="welcome-what">
           <button type="button" class="welcome-more-ideas" @click=${() => void this.showAbout(true)}>
             What is this?
@@ -657,10 +661,17 @@ export class OnboardingWelcome extends LitElement {
             ></qm-onboarding-slack>`
           : nothing
       }
-      ${this.widget === "slack-account" && this.workspaceError ? html`<p role="status">Could not check Slack setup. <button class="btn" @click=${() => void this.refreshWorkspace()}>Try again</button></p>` : nothing}
-      ${this.widget === "slack-account" && this.workspaceConnected === false ? html`<p role="status">QM needs to be added to your company’s Slack workspace before you can link your account. Ask an administrator to finish setup.</p>` : nothing}
       <div class="welcome-beat" style="--welcome-delay:1100ms">
-        ${this.workspaceConnected && this.widget !== "apps" && (["slack", "slack-account"].includes(this.widget) || (!this.loading && !this.error)) ? html`<qm-slack-account .user=${this.previewUser()} @slack-linked=${() => void this.refreshWorkspace()}></qm-slack-account>` : nothing}
+        ${
+          this.widget === "slack-account" ||
+          (this.workspaceConnected && !["apps", "slack"].includes(this.widget) && !this.loading && !this.error)
+            ? html`<qm-slack-account
+                .user=${this.previewUser()}
+                .pending=${this.workspaceConnected !== true}
+                @slack-linked=${() => void this.refreshWorkspace()}
+              ></qm-slack-account>`
+            : nothing
+        }
       </div>
       ${
         card || ["slack", "slack-account"].includes(this.widget)
@@ -696,7 +707,7 @@ export class OnboardingWelcome extends LitElement {
                     >
                       <strong>${outcome.title}</strong>
                       ${outcome.detail ? html`<p>${outcome.detail}</p>` : nothing}
-                      ${["cancelled", "failed"].includes(this.connectionOutcome) && this.retryService ? html`<button class="btn" @click=${() => this.authorize({ ...this.retryService!, description: "", popularity: 0 })}>Try again</button>` : nothing}
+                      ${["cancelled", "failed"].includes(this.connectionOutcome) && this.retryService ? html`<button class="btn" @click=${() => this.authorize({ ...this.retryService!, description: "", popularity: 0 }, this.retryService!.replaces)}>Try again</button>` : nothing}
                     </div>`
                   : nothing
               }

@@ -564,6 +564,10 @@ export const PROVIDERS: Record<string, OAuthProviderConfig> = {
   },
 };
 
+export function keychainRowPath(provider: string): string {
+  return `/keychain/${encodeURIComponent(provider)}`;
+}
+
 export function oauthCallbackUrl(base: string, provider: string): string {
   return `${base.replace(/\/$/, "")}/v1/connectors/oauth/${encodeURIComponent(provider)}/callback`;
 }
@@ -732,7 +736,7 @@ export function sealOAuthState(
 
 export async function openOAuthState(
   sealed: string,
-  opts: { secret: string; now?: () => number; maxAgeMs?: number },
+  opts: { secret: string | string[]; now?: () => number; maxAgeMs?: number },
 ): Promise<OAuthState> {
   if (!opts.secret) throw new Error("OAuth state secret required");
   const parsed = await verifySignedPayload(sealed, opts.secret);

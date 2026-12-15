@@ -3,7 +3,6 @@ import { test } from "node:test";
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { createPostgresSessionStore } from "../src/sessions/postgres-session-store.ts";
-import { applyPgMigrations, registeredPgMigrations } from "../src/persistence/pg-pool.ts";
 import { scopeId } from "../src/types.ts";
 import { ambientTenant } from "../src/tenants/context.ts";
 
@@ -15,7 +14,7 @@ test("markSessionDeleted esconde a sessão de listByParticipant e listDeletedBef
 
   assert.equal((await store.listByParticipant("alice")).length, 1);
 
-  await store.markSessionDeleted(ambientTenant(), s.id, 1_000);
+  await store.markSessionsDeleted(ambientTenant(), [s.id], 1_000);
   assert.equal((await store.listByParticipant("alice")).length, 0, "deletada some da listagem");
 
   assert.deepEqual(await store.listDeletedBefore(ambientTenant(), 500), [], "antes do corte: nada");
@@ -44,7 +43,12 @@ for (const backend of backends) {
     await store.setParentSession(grandchild.id, child.id);
     for (const s of [root, child, grandchild]) await store.addParticipant(s.id, owner);
 
-    await store.markSessionDeleted(ambientTenant(), root.id, 1_000);
+    const tree = [...(await store.dependentsOf(ambientTenant(), root.id)), root];
+    await store.markSessionsDeleted(
+      ambientTenant(),
+      tree.map((s) => s.id),
+      1_000,
+    );
 
     assert.deepEqual(await store.listByParticipant(owner), [], "nenhum da árvore aparece na listagem");
     assert.equal(await store.getForParticipant(child.id, owner), null, "o subagente não abre direto");
@@ -61,72 +65,10 @@ for (const backend of backends) {
       const owner = `alice-${randomUUID()}`;
       const session = await store.getOrCreateByThread(`web:${owner}:t`, "dm", scopeId("personal", owner));
 
-      await store.markSessionDeleted(ambientTenant(), session.id, 1_000);
+      await store.markSessionsDeleted(ambientTenant(), [session.id], 1_000);
 
       assert.equal((await store.get(session.id))?.deletedAt, 1_000);
       assert.equal((await store.getByThread(`web:${owner}:t`))?.deletedAt, 1_000);
     },
   );
 }
-
-test(
-  "postgres: a migração estende a exclusão já feita aos subagentes",
-  { skip: databaseUrl ? false : "set DATABASE_URL to run the Postgres variant" },
-  async () => {
-    const store = createPostgresSessionStore(databaseUrl!);
-    const owner = `alice-${randomUUID()}`;
-    const scope = scopeId("personal", owner);
-    const threadRef = `web:${owner}:inbox`;
-    const root = await store.getOrCreateByThread(threadRef, "dm", scope);
-    const child = await store.getOrCreateByThread(`sub:${owner}:child`, "dm", scope);
-    await store.setParentSession(child.id, root.id);
-    await store.addParticipant(child.id, owner);
-    const pg = (await import("pg")).default;
-    const pool = new pg.Pool({ connectionString: databaseUrl! });
-    try {
-      await pool.query("UPDATE sessions SET deleted_at = 1000 WHERE id = $1", [root.id]);
-      const backfill = registeredPgMigrations(databaseUrl!).filter((m) =>
-        m.id.startsWith("sessions/store/albatroz-0002"),
-      );
-      assert.equal(backfill.length, 1);
-      await pool.query("DELETE FROM qm_schema_migrations WHERE id = $1", [backfill[0]!.id]);
-      await applyPgMigrations(pool, backfill);
-    } finally {
-      await pool.end();
-    }
-
-    assert.equal(await store.getForParticipant(child.id, owner), null);
-    assert.ok((await store.listDeletedBefore(ambientTenant(), 2_000)).includes(child.id));
-  },
-);
-
-test(
-  "postgres: a migração manda para purga imediata o inbox e a edição de app já apagados",
-  { skip: databaseUrl ? false : "set DATABASE_URL to run the Postgres variant" },
-  async () => {
-    const store = createPostgresSessionStore(databaseUrl!);
-    const owner = `alice-${randomUUID()}`;
-    const scope = scopeId("personal", owner);
-    const inbox = await store.getOrCreateByThread(`web:${owner}:inbox`, "dm", scope);
-    const appEdit = await store.getOrCreateByThread(`web:${owner}:app-edit:painel`, "dm", scope);
-    const ordinary = await store.getOrCreateByThread(`web:${owner}:${randomUUID()}`, "dm", scope);
-    const pg = (await import("pg")).default;
-    const pool = new pg.Pool({ connectionString: databaseUrl! });
-    try {
-      await pool.query("UPDATE sessions SET deleted_at = 5000 WHERE id = ANY($1::text[])", [
-        [inbox.id, appEdit.id, ordinary.id],
-      ]);
-      const backfill = registeredPgMigrations(databaseUrl!).filter((m) =>
-        m.id.startsWith("sessions/store/albatroz-0002"),
-      );
-      await pool.query("DELETE FROM qm_schema_migrations WHERE id = $1", [backfill[0]!.id]);
-      await applyPgMigrations(pool, backfill);
-    } finally {
-      await pool.end();
-    }
-
-    const dueNow = new Set(await store.listDeletedBefore(ambientTenant(), 1));
-    assert.ok(dueNow.has(inbox.id) && dueNow.has(appEdit.id), "inbox e edição de app saem na próxima varredura");
-    assert.ok(!dueNow.has(ordinary.id), "um chat comum segue o prazo de 30 dias");
-  },
-);

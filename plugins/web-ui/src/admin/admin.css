@@ -559,7 +559,11 @@
 }
 #app-view .dense-row .file-thumb {
   width: 36px;
-  height: 28px;
+  height: var(--file-thumb-height);
+}
+#app-view .dense-row:has(.file-thumb) {
+  --file-thumb-height: 28px;
+  contain-intrinsic-size: auto var(--file-thumb-height);
 }
 #app-view .status {
   font-size: var(--font-13);
@@ -575,13 +579,6 @@
 }
 #app-view .empty {
   padding: 10px 0;
-}
-#app-view .loadingline {
-  color: var(--muted-foreground);
-  padding: 18px;
-  border: 1px dashed var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--card);
 }
 #app-view .pager {
   display: flex;
@@ -608,6 +605,8 @@
   flex-direction: column;
 }
 #app-view .dense-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 17px;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -939,6 +938,53 @@
   flex-wrap: wrap;
   margin-top: 5px;
 }
+/* OAuth apps: the AI access list's rounded card, rule-divided rows and logo tile. */
+#app-view .oauth-app-list {
+  overflow: hidden;
+}
+#app-view .oauth-app-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 62px;
+  padding: 14px 18px;
+  border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, var(--background));
+}
+#app-view .oauth-app-row:first-child {
+  border-top: 0;
+}
+#app-view .oauth-app-row.is-editing {
+  background: color-mix(in srgb, var(--foreground) 3.5%, transparent);
+}
+#app-view .oauth-app-row > .connector-logo {
+  align-self: flex-start;
+}
+#app-view .oauth-app-row > .credential-main {
+  flex: 1;
+}
+#app-view .oauth-app-row .credential-title strong {
+  font-size: var(--font-14);
+  font-weight: 500;
+}
+#app-view .oauth-app-row .credential-main > .hint {
+  margin: 2px 0 0;
+  font-size: var(--font-12-5);
+}
+#app-view .oauth-app-row .credential-badges {
+  margin-top: 6px;
+}
+#app-view #view-connectors .badge {
+  display: inline-flex;
+  padding: 2px 8px;
+  font-size: var(--font-12-5);
+  font-weight: 500;
+  line-height: 1.4;
+}
+#app-view .oauth-app-row > .credential-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 #app-view .sc-form-head {
   display: flex;
   align-items: center;
@@ -1017,7 +1063,6 @@
   color: var(--muted-foreground);
 }
 #app-view[data-subview="slack-settings"] #view-governance section.card:not(.sv-slack-settings),
-#app-view[data-subview="models"] #view-governance section.card:not(.sv-models),
 #app-view[data-subview="credentials"] #view-governance section.card:not(.sv-credentials),
 #app-view[data-subview="customize"] #view-governance section.card:not(.sv-customize),
 #app-view[data-subview="governance"] #view-governance section.card:not(.sv-governance) {
@@ -1051,6 +1096,9 @@
   border-radius: 6px;
   cursor: pointer;
   font-size: var(--font-13);
+}
+#app-view .sc-picker-item + .sc-picker-item {
+  margin-top: 2px;
 }
 #app-view .sc-picker-item:hover {
   background: var(--secondary);
@@ -1370,6 +1418,14 @@
   #app-view .credential-actions {
     justify-content: flex-start;
   }
+  #app-view .oauth-app-row {
+    flex-wrap: wrap;
+    padding-inline: 14px;
+  }
+  #app-view .oauth-app-row > .credential-actions {
+    flex-basis: 100%;
+    padding-left: 42px;
+  }
   #app-view .soul-diff {
     grid-template-columns: 1fr;
   }
@@ -1500,7 +1556,8 @@
   margin-top: 12px;
 }
 #app-view #view-governance :is(.card, .parity-subsection) > .foot [data-save],
-#app-view #view-governance :is(.card, .parity-subsection) > .foot #sc-save {
+#app-view #view-governance :is(.card, .parity-subsection) > .foot #sc-save,
+#app-view #view-governance .settings-section-head > [data-save] {
   flex: 0 0 auto;
   min-width: 76px;
   min-height: 32px;
@@ -1540,7 +1597,8 @@
   font-weight: 400;
 }
 #app-view #view-governance :is(.card, .parity-subsection) > .foot [data-save]:disabled,
-#app-view #view-governance :is(.card, .parity-subsection) > .foot #sc-save:disabled {
+#app-view #view-governance :is(.card, .parity-subsection) > .foot #sc-save:disabled,
+#app-view #view-governance .settings-section-head > [data-save]:disabled {
   color: color-mix(in srgb, var(--foreground) 32%, var(--background));
   background: color-mix(in srgb, var(--foreground) 3%, var(--background));
   border: 1px solid color-mix(in srgb, var(--foreground) 8%, var(--background));
@@ -1812,30 +1870,6 @@
   min-width: 18px;
   height: 18px;
 }
-#app-view #view-governance #card-runtimes > .runtime-rows,
-#app-view #view-governance .runtime-row {
-  display: grid;
-  grid-column: 1 / -1;
-  grid-template-columns: subgrid;
-  align-items: center;
-}
-#app-view #view-governance .runtime-row {
-  min-height: 40px;
-}
-#app-view #view-governance .runtime-label {
-  font-size: var(--font-14);
-  font-weight: 500;
-}
-#app-view #view-governance .runtime-row > :last-child {
-  justify-self: start;
-}
-#app-view #view-governance .runtime-row > input {
-  width: 120px;
-}
-#app-view #view-governance .runtime-hint {
-  grid-column: 2;
-  margin: 0;
-}
 #app-view #view-governance .setting-toggle input:checked + .setting-switch {
   border-color: var(--cta);
   background: var(--cta);
@@ -1843,73 +1877,17 @@
 #app-view #view-governance .setting-toggle input:focus-visible + .setting-switch {
   outline-color: var(--cta);
 }
-#app-view .model-list {
+#app-view .model-row {
+  flex-wrap: nowrap;
+  gap: 10px;
+}
+#app-view .model-add {
   display: flex;
-  flex-wrap: wrap;
   gap: 8px;
-  align-items: center;
-  min-height: 32px;
+  width: min(100%, 360px);
 }
-#app-view .model-list > .hint {
-  margin: 0;
-}
-#app-view .model-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 5px 7px 5px 10px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--secondary);
-  font-size: var(--font-13);
-}
-#app-view #view-governance .model-chip button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 22px;
-  width: 22px;
-  height: 22px;
-  min-width: 22px;
-  min-height: 22px;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--muted-foreground);
-  font-size: var(--font-16);
-  line-height: 1;
-}
-#app-view #view-governance .model-chip button:hover {
-  background: color-mix(in srgb, var(--foreground) 8%, transparent);
-  color: var(--foreground);
-}
-#app-view .model-add-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  max-width: 520px;
-  margin: 0 0 14px;
-}
-#app-view .model-add-field {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-#app-view .model-add-field label {
-  margin-bottom: 5px;
-}
-#app-view .model-add-row > button {
-  flex: none;
-}
-@media (max-width: 520px) {
-  #app-view .model-add-row {
-    align-items: stretch;
-    flex-direction: column;
-  }
-  #app-view .model-add-row > button {
-    align-self: flex-start;
-  }
+#app-view [data-runtime-row] > input {
+  width: 120px;
 }
 #app-view .egress-actions {
   display: flex;
@@ -2038,10 +2016,6 @@
 #app-view #view-governance .sv-customize > .head {
   row-gap: 0;
 }
-#app-view #feature-flag-list {
-  display: grid;
-  gap: 10px;
-}
 #app-view #card-decisions .decision-form,
 #app-view #card-decisions .decision-option {
   display: grid;
@@ -2063,14 +2037,12 @@
   width: 100%;
   min-height: 60px;
 }
-#app-view #feature-flag-list .feature-flag-row,
 #app-view #card-decisions .feature-flag-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 12px;
   align-items: center;
 }
-#app-view #feature-flag-list .feature-flag-row code,
 #app-view #card-decisions .feature-flag-row code {
   min-width: 0;
   overflow-wrap: anywhere;
@@ -2078,7 +2050,28 @@
 #app-view #card-feature-flags .feature-flag-editor {
   display: grid;
   gap: 12px;
-  margin-top: 16px;
+}
+#app-view #card-feature-flags .project-member-results {
+  max-height: 240px;
+  overflow-y: auto;
+}
+#app-view #card-feature-flags .feature-flag-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#app-view #card-feature-flags .feature-flag-pills .scope-chip {
+  gap: 4px;
+  padding: 3px 4px 3px 10px;
+  color: var(--foreground);
+  font-size: var(--font-13);
+}
+#app-view #card-feature-flags .project-member-result {
+  min-height: 36px;
+  padding: 3px 8px;
+}
+#app-view #card-feature-flags .project-member-result > .inbox-avatar {
+  display: none;
 }
 #app-view #view-governance .sv-customize .body label:not(.setting-toggle) {
   font-size: var(--font-13);
@@ -2378,28 +2371,6 @@
 :where(#app-view) :is(.admin-main, dialog) .setting-toggle input:checked + .setting-switch {
   border-color: var(--cta);
   background: var(--cta);
-}
-:where(#app-view) :is(.admin-main, dialog) .model-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 1px solid var(--border);
-  border-radius: var(--control-radius);
-  padding: 4px 8px;
-  background: var(--secondary);
-  font-size: var(--control-font);
-}
-:where(#app-view) :is(.admin-main, dialog) .model-chip button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  min-height: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--muted-foreground);
 }
 :where(#app-view)
   :is(.admin-main, dialog)
