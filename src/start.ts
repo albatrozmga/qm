@@ -6,7 +6,7 @@ import type { Config } from "./config.ts";
 import { buildApp } from "./wiring.ts";
 import { createServer } from "./api/server.ts";
 import { dockerDaemonFailure } from "./deploy/docker-deploy-provider.ts";
-import { errMessage, reportFailureAs, swallowAs } from "./util/errors.ts";
+import { errMessage, reportFailure, reportFailureAs, swallowAs } from "./util/errors.ts";
 import { sleep } from "./util/async.ts";
 import {
   normalizeSlackApiUrl,
@@ -293,7 +293,10 @@ export async function startQm(
       resume() {
         built.scheduler.start(1000);
         inBootTenant(tenant, (bound) => {
-          if (!bound) return;
+          if (!bound) {
+            reportFailure("deleted-session-sweeper", new Error("no single boot tenant; deleted chats are not purged"));
+            return;
+          }
           deletedSessions ??= deletedSessionSweeper(bound, built.sessions);
           deletedSessions.start();
         });

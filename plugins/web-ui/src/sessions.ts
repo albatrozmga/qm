@@ -1827,7 +1827,12 @@ let pendingDeleteId: string | null = null;
 
 function deletableWebChat(s: CoreSession): boolean {
   const prefix = `web:${appState.me?.user ?? ""}:`;
-  return s.type === "dm" && s.threadRef.startsWith(prefix) && isUuid(s.threadRef.slice(prefix.length));
+  return (
+    s.type === "dm" &&
+    s.scopeId === appState.me?.personalScope &&
+    s.threadRef.startsWith(prefix) &&
+    isUuid(s.threadRef.slice(prefix.length))
+  );
 }
 
 async function deleteSessionAction(s: CoreSession): Promise<void> {
