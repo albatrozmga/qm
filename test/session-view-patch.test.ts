@@ -1,6 +1,7 @@
 import "./support/auto-fake-sprites.ts";
 
 import { test } from "node:test";
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -53,7 +54,7 @@ async function patch(
 test("POST /v1/sessions/:id/delete soft-deletes then 404s on repeat", async () => {
   const srv = start();
   try {
-    const id = await newSession(srv.base, "web:U1:delete-route");
+    const id = await newSession(srv.base, `web:U1:${randomUUID()}`);
     const post = (body: Record<string, unknown>) =>
       fetch(`${srv.base}/v1/sessions/${encodeURIComponent(id)}/delete`, {
         method: "POST",

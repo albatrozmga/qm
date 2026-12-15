@@ -3437,6 +3437,7 @@ CREATE TABLE public.sessions (
     ephemeral boolean DEFAULT false NOT NULL,
     fire_and_forget boolean DEFAULT false NOT NULL,
     first_user_source jsonb,
+    deleted_at bigint,
     CONSTRAINT sessions_first_user_source_client CHECK ((((first_user_source -> 'client'::text) IS NULL) OR ((first_user_source ->> 'surface'::text) = 'web'::text))),
     CONSTRAINT sessions_fork_provenance_pair CHECK (((forked_from_session_id IS NULL) = (fork_boundary_seq IS NULL)))
 )
@@ -5891,3 +5892,4 @@ INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0046-w
 INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0047-sessions-first-user-source', '50710f9beeddbf140813838a83d67918d89518b588fbe8df87638a52e3157362');
 INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0048-validate-sessions-first-user-source-client', 'a12d7286f340eb50937cc9235cbe9b539b2067e2bc63f142249cbb140b30d213');
 INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0049-zero-negative-request-cost', 'c95f650a89cc58db6e1109383a1d7239b158660ed8145050d68c0e6cdfff45a7');
+INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/albatroz-0001-sessions-deleted-at', '88e26b785b93c4ed9b1d1d3a75360aace69d5a5a5665ca69d984783a9c3a2e4d');

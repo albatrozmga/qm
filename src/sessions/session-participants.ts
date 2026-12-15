@@ -432,7 +432,7 @@ export function createSessionParticipants(
          )
          UPDATE participants p SET notified_at = reply.at
            FROM sessions s, reply, asked
-          WHERE p.session_id = $1 AND s.id = p.session_id AND s.parent_session_id IS NULL AND s.surface = 'web' AND ${LISTED_SIDE_CHAT}
+          WHERE p.session_id = $1 AND s.id = p.session_id AND s.deleted_at IS NULL AND s.parent_session_id IS NULL AND s.surface = 'web' AND ${LISTED_SIDE_CHAT}
             AND NOT starts_with(s.thread_ref, 'web:' || p.principal_id || ':app-edit:')
             AND NOT (s.fire_and_forget AND p.archived)
             AND reply.at - COALESCE(asked.at, 0) >= $2

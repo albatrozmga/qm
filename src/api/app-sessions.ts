@@ -38,7 +38,7 @@ import { supportsProcessSessions } from "../sandbox/sandbox.ts";
 import { ProcessSessionGoneError } from "../sandbox/exec-process-session.ts";
 import { cronIsActive, cronTiedTo } from "../cron/cron-store.ts";
 import { cronRef, deployRef, encodeRef, fileRef, parseRef, skillRef } from "../acl/resource-ref.ts";
-import { samePerson } from "../directory/person.ts";
+import { freshWebThread, samePerson } from "../directory/person.ts";
 import { AdminError } from "../admin/admin-service.ts";
 import { swallowAs } from "../util/errors.ts";
 import {
@@ -101,9 +101,6 @@ const GOAL_CANCEL_WAIT_MS = 30_000;
 const holdsItsFiles = (scope: ScopeId): boolean => parseScopeId(scope).kind === "persona";
 
 const MAX_LISTED_CHILDREN = 500;
-
-const softDeletableChat = ({ type, threadRef }: Pick<Session, "type" | "threadRef">): boolean =>
-  type === "dm" && threadRef.startsWith("web:") && !threadRef.endsWith(":inbox") && !threadRef.includes(":app-edit:");
 
 export function createSessionMethods(
   deps: AppDeps,
@@ -1386,14 +1383,18 @@ export function createSessionMethods(
       const session = await sessionForViewer(sessionId, principalId);
       if (!session || parseScopeId(session.scopeId).kind !== "personal") return "not_found";
       if (!(await mayWriteSession(principalId, session))) return "not_found";
-      if (!softDeletableChat(session)) return "forbidden";
-      const tree = [...(await deps.sessions.dependentsOf(tenant, sessionId)), session];
+      if (session.type !== "dm" || !freshWebThread(session.threadRef, principalId)) return "forbidden";
+      const markTree = async () => {
+        const tree = [...(await deps.sessions.dependentsOf(tenant, sessionId)), session];
+        await deps.sessions.markSessionsDeleted(
+          tenant,
+          tree.map((s) => s.id),
+          Date.now(),
+        );
+        return tree;
+      };
+      const tree = await deps.advisoryLock.withLock("session-tree-admission", markTree);
       const threadRefs = tree.map((s) => s.threadRef);
-      await deps.sessions.markSessionsDeleted(
-        tenant,
-        tree.map((s) => s.id),
-        Date.now(),
-      );
       await stopThreadsRuns(tenant, deps.runs, deps.signals, threadRefs);
       await waitForNoRunningRuns(tenant, deps.runs, threadRefs, STOP_RUN_WAIT_MS).catch((err: unknown) =>
         reportFailure("session.soft-delete.wait", err),

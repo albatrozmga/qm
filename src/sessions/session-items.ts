@@ -621,7 +621,7 @@ export function createSessionItems(deps: {
            FROM (
              SELECT i.tenant_id, i.session_id, i.created_at, COALESCE(i.body->>'display', i.text) AS text
                FROM items i
-               JOIN sessions s ON s.id = i.session_id AND s.origin = 'conversation'
+               JOIN sessions s ON s.id = i.session_id AND s.origin = 'conversation' AND s.deleted_at IS NULL
               WHERE i.tenant_id = $1 AND i.author = ANY($2::text[]) AND ${authoredUserTurn("i")}
                 AND i.body->>'speakerId' = i.author AND i.hidden IS DISTINCT FROM true
               ORDER BY i.created_at DESC LIMIT $3

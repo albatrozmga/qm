@@ -99,6 +99,7 @@ import {
 } from "./personas";
 import { errMessage, swallow, swallowAs } from "../../chassis/src/errors";
 import { UNLISTED_SESSION_SURFACES } from "../../chassis/src/session-surfaces.ts";
+import { isUuid } from "../../chassis/src/uuid.ts";
 import { brandName, copyText, menuSelect, relTime, sheenLabel, workingWave } from "./ui";
 import { renameField } from "./rename-field";
 import { chatSurfaceMark } from "./surface-mark";
@@ -1825,12 +1826,8 @@ function markOpenSessionsRead(): void {
 let pendingDeleteId: string | null = null;
 
 function deletableWebChat(s: CoreSession): boolean {
-  return (
-    s.type === "dm" &&
-    s.threadRef.startsWith("web:") &&
-    !s.threadRef.endsWith(":inbox") &&
-    !s.threadRef.includes(":app-edit:")
-  );
+  const prefix = `web:${appState.me?.user ?? ""}:`;
+  return s.type === "dm" && s.threadRef.startsWith(prefix) && isUuid(s.threadRef.slice(prefix.length));
 }
 
 async function deleteSessionAction(s: CoreSession): Promise<void> {

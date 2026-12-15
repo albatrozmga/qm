@@ -292,10 +292,11 @@ export async function startQm(
     built.runtime.start({
       resume() {
         built.scheduler.start(1000);
-        deletedSessions ??= inBootTenant(tenant, (bound) =>
-          bound ? deletedSessionSweeper(bound, built.sessions) : undefined,
-        );
-        deletedSessions?.start();
+        inBootTenant(tenant, (bound) => {
+          if (!bound) return;
+          deletedSessions ??= deletedSessionSweeper(bound, built.sessions);
+          deletedSessions.start();
+        });
         for (const runtime of slackRuntimes) runtime.start();
       },
       async standDown() {
