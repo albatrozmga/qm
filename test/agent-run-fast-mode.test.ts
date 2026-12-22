@@ -22,6 +22,7 @@ test("modelSupportsFastMode allows only the documented direct Opus ids", () => {
     assert.equal(modelSupportsFastMode(id), true, `${id} should support fast mode`);
   }
   for (const id of [
+    "claude-opus-5-6",
     "claude-sonnet-4-6",
     "claude-haiku-4-5",
 

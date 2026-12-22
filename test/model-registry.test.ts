@@ -85,6 +85,21 @@ test("Opus 5.5 is selectable with compatible credentials, without changing defau
   );
 });
 
+test("Opus 5.6 is adaptive-only at Opus 5.5 rates, selectable, without fast mode or a new default", () => {
+  const id = "claude-opus-5-6";
+  const model = resolveModel(id);
+  assert.ok(model);
+  assert.equal(model.provider, "anthropic");
+  assert.equal(model.contextWindow, 1_000_000);
+  assert.equal(model.maxTokens, 128_000);
+  assert.deepEqual(model.cost, { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5, tiers: undefined });
+  assert.deepEqual(model.thinkingLevelMap, { xhigh: "xhigh", max: "max", off: null });
+  assert.equal(safeModelMetadata(id)?.label, "Opus 5.6");
+  assert.ok(SELECTABLE_BASE_MODELS.some((entry) => entry.id === id));
+  assert.equal(modelSupportsFastMode(id), false);
+  assert.equal(defaultModel(), "claude-opus-5");
+});
+
 test("Sonnet 5.5 never turns thinking off, rejects temperature and fast mode, and leaves defaults alone", () => {
   const id = "claude-sonnet-5-5";
   const model = resolveModel(id);

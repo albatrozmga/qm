@@ -23,6 +23,7 @@ export async function completeChatRequest(
   purpose: "browser" | "sandbox",
 ) {
   const { model } = route;
+  const alwaysThinks = model.api === "anthropic-messages" && model.thinkingLevelMap?.off === null;
   if (body.tools || body.tool_choice || body.parallel_tool_calls || !Array.isArray(body.messages))
     throw new ChatCompletionError(
       "Only plain chat completions are supported here: no tools or tool_choice, and a messages array",
@@ -77,6 +78,7 @@ export async function completeChatRequest(
         name: "structured_result",
         description: "Return the structured result.",
         parameters: Type.Unsafe(schema),
+        ...(alwaysThinks ? { constrainedSampling: { type: "json_schema" as const, strict: "prefer" as const } } : {}),
       },
     ];
     systems.push("Return your result by calling structured_result exactly once.");
@@ -96,7 +98,8 @@ export async function completeChatRequest(
           const payload = object(raw);
           if (!payload) throw new ChatCompletionError("Invalid model request");
           let toolChoice: object = { type: "function", name: "structured_result" };
-          if (modelApi === "anthropic-messages") toolChoice = { type: "tool", name: "structured_result" };
+          if (modelApi === "anthropic-messages")
+            toolChoice = alwaysThinks ? { type: "auto" } : { type: "tool", name: "structured_result" };
           if (modelApi === "openai-completions")
             toolChoice = { type: "function", function: { name: "structured_result" } };
           return { ...payload, tool_choice: toolChoice };
