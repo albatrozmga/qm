@@ -133,6 +133,25 @@ test("browser requests run on the person's own Claude key, as their session does
   assert.equal(calls.length, 1);
 });
 
+test("always-thinking Claude models get a strict structured_result tool under auto tool choice", async (t) => {
+  const { built, calls, post } = await browserEndpoint(t, () => anthropicToolResult({ done: true }));
+  await built.config.setPersonalModelAuth("U1", true, "anthropic");
+  await built.userModelCredentials.setApiKey("U1", "anthropic", "personal-claude-key");
+  const response = await post(
+    { browserAccount: "anthropic", browserModel: "claude-opus-5-6" },
+    { ...structuredRequest, model: "claude-opus-5-6" },
+  );
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.equal(
+    ((await response.json()) as { choices: Array<{ message: { content: string } }> }).choices[0]?.message.content,
+    '{"done":true}',
+  );
+  assert.deepEqual(calls[0]?.body.tool_choice, { type: "auto" });
+  const tools = calls[0]?.body.tools as Array<{ name: string; strict?: boolean }>;
+  assert.equal(tools.find((tool) => tool.name === "structured_result")?.strict, true);
+  assert.match(JSON.stringify(calls[0]?.body.system), /calling structured_result exactly once/);
+});
+
 test("a failed browser request names the model and the account it billed", async (t) => {
   const { built, post } = await browserEndpoint(
     t,
