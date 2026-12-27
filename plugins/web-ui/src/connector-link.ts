@@ -27,7 +27,7 @@ export const CONNECTOR_LABELS: Record<string, { name: string; hosts: string }> =
   },
   microsoft: {
     name: "Microsoft 365",
-    hosts: "Outlook mail & OneDrive",
+    hosts: "Outlook, OneDrive & SharePoint",
   },
   x: {
     name: "X (Twitter)",

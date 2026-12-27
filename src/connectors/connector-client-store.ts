@@ -1,8 +1,8 @@
 import { orgId as configOrgId } from "../config.ts";
 import { randomBytes, createCipheriv, createDecipheriv, createHash, hkdfSync } from "node:crypto";
 import type { ConsentMode, OAuthClientResolver, ResolvedClient } from "./oauth.ts";
-import { PROVIDERS, createSecretClientResolver } from "./oauth.ts";
-import type { SecretSource } from "../credentials/secret-source.ts";
+import { PROVIDERS, createSecretClientResolver, tenantPin } from "./oauth.ts";
+import { createEnvSecretSource, type SecretSource } from "../credentials/secret-source.ts";
 
 export interface StoredConnectorClient {
   scopeId: string;
@@ -126,7 +126,8 @@ export function createConnectorClientResolver(opts: {
   orgScopeId: (orgId: string) => string;
   secrets?: SecretSource;
 }): OAuthClientResolver {
-  const envResolver = createSecretClientResolver(opts.secrets);
+  const secrets = opts.secrets ?? createEnvSecretSource();
+  const envResolver = createSecretClientResolver(secrets);
   return async (providerName, ctx): Promise<ResolvedClient> => {
     if (!PROVIDERS[providerName]) throw new Error(`unknown OAuth provider: ${providerName}`);
     const orgId = configOrgId();
@@ -140,6 +141,7 @@ export function createConnectorClientResolver(opts: {
         ...(rec.scopes ? { scopes: rec.scopes } : {}),
         ...(rec.redirectAllowlist ? { redirectAllowlist: rec.redirectAllowlist } : {}),
         ...(rec.hostedDomain ? { hostedDomain: rec.hostedDomain } : {}),
+        ...(await tenantPin(providerName, secrets)),
       };
     }
     return envResolver(providerName, ctx);

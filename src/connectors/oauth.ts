@@ -178,26 +178,47 @@ function makeTokenAdapters(opts: {
 
 const { exchange: defaultExchange, refresh: defaultRefresh } = makeTokenAdapters({});
 
-const googleExchange: OAuthExchangeAdapter = async (args) => {
-  const { client, accountType } = args;
-  const { hosts, token, raw } = await defaultExchange(args);
-  if (accountType === "company" && client.hostedDomain) {
-    const idToken = typeof raw?.id_token === "string" ? raw.id_token : "";
-    let claims: Record<string, unknown> | undefined;
-    try {
-      if (idToken) claims = decodeJwt(idToken);
-    } catch (e) {
-      swallow("google id_token decode", e);
+function companyAccountExchange(check: {
+  label: string;
+  claim: string;
+  expected: (args: OAuthAdapterArgs) => string | undefined;
+  boundary: string;
+}): OAuthExchangeAdapter {
+  return async (args) => {
+    const { hosts, token, raw } = await defaultExchange(args);
+    const expected = check.expected(args);
+    if (expected) {
+      const idToken = typeof raw?.id_token === "string" ? raw.id_token : "";
+      let claims: Record<string, unknown> | undefined;
+      try {
+        if (idToken) claims = decodeJwt(idToken);
+      } catch (e) {
+        swallow(`${check.label.toLowerCase()} id_token decode`, e);
+      }
+      const actual = claims?.[check.claim];
+      if (typeof actual !== "string" || actual.toLowerCase() !== expected.toLowerCase()) {
+        throw new Error(
+          `connected account is not in the ${expected} ${check.boundary} — pick your company ${check.label} account`,
+        );
+      }
     }
-    const hd = typeof claims?.hd === "string" ? claims.hd : "";
-    if (hd.toLowerCase() !== client.hostedDomain.toLowerCase()) {
-      throw new Error(
-        `connected account is not in the ${client.hostedDomain} workspace — pick your company Google account`,
-      );
-    }
-  }
-  return { hosts, token };
-};
+    return { hosts, token };
+  };
+}
+
+const googleExchange = companyAccountExchange({
+  label: "Google",
+  claim: "hd",
+  expected: ({ client, accountType }) => (accountType === "company" ? client.hostedDomain : undefined),
+  boundary: "workspace",
+});
+
+const microsoftExchange = companyAccountExchange({
+  label: "Microsoft",
+  claim: "tid",
+  expected: ({ client, accountType }) => (accountType === "personal" ? undefined : client.tenantId),
+  boundary: "tenant",
+});
 
 const github = makeTokenAdapters({ acceptJson: true, rejectErrorBody: true, label: "github" });
 
@@ -296,24 +317,36 @@ export const PROVIDERS: Record<string, OAuthProviderConfig> = {
     hosts: ["graph.microsoft.com"],
     authUrl: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
     tokenUrl: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-    scopes: ["offline_access", "User.Read", "Mail.ReadWrite", "Mail.Send", "Files.ReadWrite.All"],
+    scopes: [
+      "openid",
+      "offline_access",
+      "User.Read",
+      "Mail.ReadWrite",
+      "Mail.Send",
+      "Calendars.ReadWrite",
+      "Files.ReadWrite.All",
+      "Sites.Read.All",
+      "Tasks.ReadWrite",
+    ],
     clientIdEnv: "MICROSOFT_OAUTH_CLIENT_ID",
     clientSecretEnv: "MICROSOFT_OAUTH_CLIENT_SECRET",
     redirectPath: "microsoft/callback",
     consentMode: "standard",
     egressRule: ["graph.microsoft.com", "login.microsoftonline.com"],
+    exchange: microsoftExchange,
     setupGuide: {
       console: "Microsoft Entra admin center → App registrations",
       url: "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
       steps: [
         "Open the app registration people sign in with (or create a Web app registration).",
         "Under Authentication, add the redirect URI shown below as a Web redirect URI.",
-        "Under API permissions, add the Microsoft Graph delegated permissions offline_access, User.Read, Mail.ReadWrite, Mail.Send and Files.ReadWrite.All.",
+        "Under API permissions, add the Microsoft Graph delegated permissions openid, offline_access, User.Read, Mail.ReadWrite, Mail.Send, Calendars.ReadWrite, Files.ReadWrite.All, Sites.Read.All and Tasks.ReadWrite.",
         "Choose Grant admin consent so people connect at sign-in without a consent prompt.",
         "Under Certificates & secrets, create a client secret, then paste the Application (client) ID + secret below.",
+        "Optionally set MICROSOFT_TENANT_ID to your directory (tenant) ID so only your organization's accounts connect, except connections explicitly marked personal.",
       ],
       scopesRationale:
-        "Mail.ReadWrite/Mail.Send back Outlook mail, Files.ReadWrite.All backs OneDrive and SharePoint files, offline_access keeps the connection after the session ends.",
+        "Mail.ReadWrite/Mail.Send back Outlook mail, Calendars.ReadWrite the calendar, Files.ReadWrite.All OneDrive and SharePoint files, Sites.Read.All SharePoint sites, Tasks.ReadWrite To Do; openid identifies the tenant, offline_access keeps the connection after the session ends.",
     },
   },
 
@@ -629,22 +662,35 @@ export interface ResolvedClient {
   scopes?: string[];
   redirectAllowlist?: string[];
   hostedDomain?: string;
+  tenantId?: string;
   clientRef: string;
 }
 
 export type OAuthClientResolver = (provider: string, ctx: { accountType?: AccountType }) => Promise<ResolvedClient>;
 
+export async function tenantPin(provider: string, secrets: SecretSource): Promise<{ tenantId?: string }> {
+  const tenantId = provider === "microsoft" ? await secrets.get("MICROSOFT_TENANT_ID") : undefined;
+  return tenantId ? { tenantId } : {};
+}
+
 export function createSecretClientResolver(secrets: SecretSource = createEnvSecretSource()): OAuthClientResolver {
   return async (providerName) => {
     const p = PROVIDERS[providerName];
     if (!p) throw new Error(`unknown OAuth provider: ${providerName}`);
-    const [id, secret, hostedDomain] = await Promise.all([
+    const [id, secret, hostedDomain, tenant] = await Promise.all([
       secrets.get(p.clientIdEnv),
       secrets.get(p.clientSecretEnv),
       providerName === "google" ? secrets.get("GOOGLE_WORKSPACE_DOMAIN") : undefined,
+      tenantPin(providerName, secrets),
     ]);
     if (!id || !secret) throw new Error(`provider not configured — set ${p.clientIdEnv} and ${p.clientSecretEnv}`);
-    return { id, secret, clientRef: `env:${providerName}`, ...(hostedDomain ? { hostedDomain } : {}) };
+    return {
+      id,
+      secret,
+      clientRef: `env:${providerName}`,
+      ...(hostedDomain ? { hostedDomain } : {}),
+      ...tenant,
+    };
   };
 }
 

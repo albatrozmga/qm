@@ -1,15 +1,15 @@
 ---
 name: microsoft-365
-description: Read, search, draft, and send the user's Outlook mail and browse, read, upload, and share their OneDrive and SharePoint files through their own Microsoft 365 connection.
+description: Read, search, draft, and send the user's Outlook mail, manage their calendar and To Do tasks, and browse, read, upload, and share their OneDrive and SharePoint files through their own Microsoft 365 connection.
 requiredCapabilities:
   - egress:graph.microsoft.com
 ---
 
-# Microsoft 365 (Outlook mail and OneDrive)
+# Microsoft 365 (Outlook, calendar, OneDrive, SharePoint and To Do)
 
 Use this skill when the user asks about their Outlook email (inbox, searching, reading,
-drafting, replying, sending) or their OneDrive / SharePoint files (listing, searching,
-reading, uploading, sharing).
+drafting, replying, sending), their calendar, their To Do tasks, or their OneDrive /
+SharePoint files (listing, searching, reading, uploading, sharing).
 
 ## Connection
 
@@ -25,8 +25,9 @@ empty in a DM, they haven't connected Microsoft 365: point them to the Connector
 People who sign in to QM with Microsoft are usually connected already.
 
 A `401` means the token was rejected: have them reconnect. A `403` naming a permission means
-the app registration lacks it (the connector asks for `Mail.ReadWrite`, `Mail.Send` and
-`Files.ReadWrite.All`).
+the app registration lacks it (the connector asks for `Mail.ReadWrite`, `Mail.Send`,
+`Calendars.ReadWrite`, `Files.ReadWrite.All`, `Sites.Read.All` and `Tasks.ReadWrite`). People who
+connected before a permission was added get it by reconnecting.
 
 Check who is connected first when anything looks wrong:
 
@@ -60,6 +61,27 @@ curl -sS -X POST "$G/me/messages/MESSAGE_ID/createReply" -H "$A" -H 'content-typ
 curl -sS -X POST "$G/me/messages/DRAFT_ID/send" -H "$A" -H 'content-length: 0'   # send only when the user says so
 ```
 
+## Calendar
+
+```bash
+curl -sS -G "$G/me/calendarView" -H "$A" -H 'Prefer: outlook.timezone="IANA_ZONE"' \
+  --data-urlencode 'startDateTime=2026-01-05T00:00:00Z' --data-urlencode 'endDateTime=2026-01-06T00:00:00Z' \
+  --data-urlencode '$select=id,subject,start,end,location,organizer,attendees' --data-urlencode '$orderby=start/dateTime'
+curl -sS -X POST "$G/me/events" -H "$A" -H 'content-type: application/json' --data @- <<'JSON'
+{"subject":"...","start":{"dateTime":"2026-01-05T10:00:00","timeZone":"IANA_ZONE"},"end":{"dateTime":"2026-01-05T10:30:00","timeZone":"IANA_ZONE"}}
+JSON
+```
+
+`IANA_ZONE` is the user's own time zone, such as `Europe/London`, and the window's offsets should match it. Adding `attendees` sends invitations, so confirm with the user first.
+
+## To Do
+
+```bash
+curl -sS "$G/me/todo/lists" -H "$A"
+curl -sS "$G/me/todo/lists/LIST_ID/tasks" -H "$A"
+curl -sS -X POST "$G/me/todo/lists/LIST_ID/tasks" -H "$A" -H 'content-type: application/json' --data '{"title":"..."}'
+```
+
 ## OneDrive and SharePoint files
 
 ```bash
@@ -72,6 +94,14 @@ curl -sS -X PUT "$G/me/drive/root:/Uploads/report.csv:/content" -H "$A" \
   -H 'content-type: text/csv' --data-binary @report.csv                    # upload up to 250 MB
 curl -sS -X POST "$G/me/drive/items/ITEM_ID/createLink" -H "$A" -H 'content-type: application/json' \
   --data '{"type":"view","scope":"organization"}'                           # share inside the org
+```
+
+SharePoint sites:
+
+```bash
+curl -sS -G "$G/sites" -H "$A" --data-urlencode 'search=finance'            # find a site
+curl -sS "$G/sites/SITE_ID/drives?\$select=id,name,webUrl" -H "$A"          # its document libraries
+curl -sS "$G/drives/DRIVE_ID/root/children" -H "$A"                         # files in a library
 ```
 
 Office documents (`.docx`, `.xlsx`, `.pptx`) download as their binary format; convert with
