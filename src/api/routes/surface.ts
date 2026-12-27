@@ -589,6 +589,18 @@ async function patchAgentConversation(ctx: ApiCtx): Promise<void> {
   });
 }
 
+const DELETE_IN_FLIGHT =
+  "A turn is running or queued in that conversation, one of its subagents or a side chat, so nothing was deleted. Retry once it has finished or been stopped";
+
+async function deleteSession(ctx: ApiCtx): Promise<void> {
+  const principalId = bodyPrincipal(ctx);
+  if (!principalId) return;
+  const outcome = await ctx.app.deleteSession(tenantOf(ctx), ctx.params.id!, principalId, async () => true);
+  if (outcome === "deleted") return sendJson(ctx.res, 200, { deleted: true });
+  if (outcome === "in_flight") return sendJson(ctx.res, 409, { error: "in_flight", message: `${DELETE_IN_FLIGHT}.` });
+  return sendJson(ctx.res, 404, { error: "not_found" });
+}
+
 async function deleteAgentConversation(ctx: ApiCtx): Promise<void> {
   const { res, app, capability } = ctx;
   if (!capability) {
@@ -606,8 +618,7 @@ async function deleteAgentConversation(ctx: ApiCtx): Promise<void> {
   if (outcome === "in_flight")
     return sendJson(res, 409, {
       error: "in_flight",
-      message:
-        "A turn is running or queued in that conversation, one of its subagents or a side chat, so nothing was deleted. Retry once it has finished or been stopped; a turn cannot delete the conversation it is running in.",
+      message: `${DELETE_IN_FLIGHT}; a turn cannot delete the conversation it is running in.`,
     });
   return sendJson(res, 200, { deleted: true });
 }
@@ -1710,6 +1721,7 @@ export const surfaceRoutes: ReadonlyArray<Route<ApiCtx>> = [
     { method: "POST", path: "/v1/sessions/:id/goal/cancel", browser: true, auth: "source", handle: cancelSessionGoal },
     { method: "POST", path: "/v1/sessions/:id/goal/resume", browser: true, auth: "source", handle: resumeSessionGoal },
     { method: "POST", path: "/v1/sessions/:id", browser: true, auth: "source", handle: patchSession },
+    { method: "DELETE", path: "/v1/sessions/:id", browser: "self", auth: "source", handle: deleteSession },
     { method: "PUT", path: "/v1/scope-pins/:id", browser: true, auth: "either", handle: putScopePin },
     { method: "DELETE", path: "/v1/scope-pins/:id", browser: true, auth: "either", handle: deleteScopePin },
     { method: "PATCH", path: "/v1/memory", browser: true, auth: "source", handle: selfMemory },

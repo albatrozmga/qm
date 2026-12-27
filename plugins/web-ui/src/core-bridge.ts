@@ -364,6 +364,10 @@ export async function updateSession(
   });
 }
 
+export async function deleteSession(id: string): Promise<void> {
+  await api(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE", body: "{}" });
+}
+
 export async function forkSession(
   id: string,
   upToSeq?: number,

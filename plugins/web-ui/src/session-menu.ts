@@ -12,6 +12,7 @@ import {
   PinOff,
   RefreshCw,
   Share,
+  Trash2,
   X,
   type IconNode,
 } from "lucide";
@@ -36,6 +37,7 @@ export interface SessionMenu {
   refreshTitle: () => void;
   previewColor: (color: string) => void;
   setColor: (color: string | null) => void;
+  remove?: () => void;
 }
 
 function tile(glyph: IconNode, label: string, run: () => void, on = false): TemplateResult {
@@ -44,8 +46,19 @@ function tile(glyph: IconNode, label: string, run: () => void, on = false): Temp
   </button>`;
 }
 
-function option(glyph: IconNode, label: string, run: () => void, disabled = false): TemplateResult {
-  return html`<button class="session-menu-option" type="button" role="menuitem" ?disabled=${disabled} @click=${run}>
+function option(
+  glyph: IconNode,
+  label: string,
+  run: () => void,
+  { disabled = false, danger = false } = {},
+): TemplateResult {
+  return html`<button
+    class="session-menu-option ${danger ? "danger" : ""}"
+    type="button"
+    role="menuitem"
+    ?disabled=${disabled}
+    @click=${run}
+  >
     ${icon(glyph, 15)}<span>${label}</span>
   </button>`;
 }
@@ -70,13 +83,10 @@ export function sessionMenuTpl(menu: SessionMenu): TemplateResult {
         )}
       </div>
       ${option(Link, "Copy link", menu.copyLink)} ${option(Pencil, "Rename", menu.rename)}
-      ${option(
-        RefreshCw,
-        menu.refreshingTitle ? "Refreshing title" : "Refresh title",
-        menu.refreshTitle,
-        menu.refreshingTitle,
-      )}
-      ${colorRow(menu)}
+      ${option(RefreshCw, menu.refreshingTitle ? "Refreshing title" : "Refresh title", menu.refreshTitle, {
+        disabled: menu.refreshingTitle,
+      })}
+      ${menu.remove ? option(Trash2, "Delete", menu.remove, { danger: true }) : nothing} ${colorRow(menu)}
     </div>
   `;
 }

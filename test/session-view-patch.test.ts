@@ -106,3 +106,27 @@ test("surface session route marks a conversation unread and read", async () => {
     await srv.close();
   }
 });
+
+test("DELETE /v1/sessions/:id permanently deletes the viewer's own chat and nobody else's", async () => {
+  const srv = start();
+  const remove = (id: string, principalId?: string) =>
+    fetch(`${srv.base}/v1/sessions/${id}`, {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ principalId }),
+    });
+  try {
+    const id = await newSession(srv.base, "web:U1:delete-me");
+    assert.equal((await remove(id)).status, 400);
+    assert.equal((await remove(id, "intruder")).status, 404);
+    assert.ok(await srv.built.sessions.get(id));
+
+    const deleted = await remove(id, "U1");
+    assert.equal(deleted.status, 200);
+    assert.deepEqual(await deleted.json(), { deleted: true });
+    assert.equal((await srv.built.sessions.get(id)) ?? null, null);
+    assert.equal((await remove(id, "U1")).status, 404);
+  } finally {
+    await srv.close();
+  }
+});

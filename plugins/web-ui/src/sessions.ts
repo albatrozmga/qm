@@ -1,7 +1,8 @@
-import { BOT_OVERVIEW } from "../../chassis/src/main-chat";
+import { appEditSlug } from "../../chassis/src/app-edit";
+import { BOT_OVERVIEW, mainChatBot } from "../../chassis/src/main-chat";
 import { openSessionShare } from "./session-share";
 import { personalScopeOf, scopePersonLabel } from "./scope-labels";
-import { api } from "./core-fetch";
+import { api, ApiError } from "./core-fetch";
 import { onCustomEmojiLoaded } from "./project-icon";
 import { html, nothing, render, type TemplateResult } from "lit";
 import { meetingOf, meetingsPageParts, meetingsReady, mountMeetingNote } from "./meeting-note";
@@ -44,6 +45,7 @@ import {
   fetchSessionRow,
   fetchTranscript,
   clearMainChat,
+  deleteSession,
   detachSession,
   inheritedTranscript,
   itemsToMessages,
@@ -1566,7 +1568,47 @@ function sessionMenuPopover(s: CoreSession): TemplateResult {
     refreshTitle: () => void refreshSessionTitle(s),
     previewColor: (color) => previewColor(s, color),
     setColor: (color) => setColor(s, color),
+    ...(deletableChat(s) ? { remove: () => void removeSession(s) } : {}),
   });
+}
+
+function deletableChat(s: CoreSession): boolean {
+  const user = appState.me?.user;
+  return (
+    s.type === "dm" &&
+    s.scopeId === appState.me?.personalScope &&
+    s.threadRef.startsWith("web:") &&
+    s.threadRef !== `web:${user}:inbox` &&
+    !s.meetingId &&
+    !appEditSlug(s.threadRef, user) &&
+    !mainChatBot(s.threadRef, user)
+  );
+}
+
+async function removeSession(s: CoreSession): Promise<void> {
+  sessionsState.openMenuId = null;
+  renderList();
+  if (
+    !window.confirm(`Delete "${sessionTitle(s)}"? Its side chats and subagents go with it, and this can't be undone.`)
+  )
+    return;
+  try {
+    await queueSessionWrite(
+      s.id,
+      () =>
+        deleteSession(s.id).catch((e: unknown) => {
+          if (!(e instanceof ApiError && e.status === 404)) throw e;
+        }),
+      () => undefined,
+    );
+    if (!returnToMainChat(s)) closeSessionSurfaces(s.id);
+    dropTranscript(s.id);
+    sessionsState.list = sessionsState.list.filter((row) => row.id !== s.id);
+    renderList();
+    await refreshSessions({ silent: true });
+  } catch (e) {
+    canvasToast(errMessage(e, "Couldn't delete this chat."));
+  }
 }
 
 const LEGACY_SESSION_COLORS = new Map([
