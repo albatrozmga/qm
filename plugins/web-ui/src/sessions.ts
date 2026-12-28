@@ -1,5 +1,4 @@
-import { appEditSlug } from "../../chassis/src/app-edit";
-import { BOT_OVERVIEW, mainChatBot } from "../../chassis/src/main-chat";
+import { BOT_OVERVIEW } from "../../chassis/src/main-chat";
 import { openSessionShare } from "./session-share";
 import { personalScopeOf, scopePersonLabel } from "./scope-labels";
 import { api, ApiError } from "./core-fetch";
@@ -103,6 +102,8 @@ import {
   viewPersona,
 } from "./personas";
 import { errMessage, swallow, swallowAs } from "../../chassis/src/errors";
+import { isUuid } from "../../chassis/src/uuid.ts";
+import { isWelcomeThread } from "./welcome-session";
 import { UNLISTED_SESSION_SURFACES } from "../../chassis/src/session-surfaces.ts";
 import { brandName, copyText, menuSelect, relTime, sheenLabel, workingWave } from "./ui";
 import { renameField } from "./rename-field";
@@ -1573,16 +1574,14 @@ function sessionMenuPopover(s: CoreSession): TemplateResult {
 }
 
 function deletableChat(s: CoreSession): boolean {
-  const user = appState.me?.user;
+  const user = appState.me?.user ?? "";
+  const own = `web:${user}:`;
   return (
     s.type === "dm" &&
     s.scopeId === appState.me?.personalScope &&
     surfaceOf(s) === "web" &&
     !s.parentSessionId &&
-    ![`web:${user}:inbox`, `web:${user}:direct`].includes(s.threadRef) &&
-    !s.meetingId &&
-    !appEditSlug(s.threadRef, user) &&
-    !mainChatBot(s.threadRef, user)
+    ((s.threadRef.startsWith(own) && isUuid(s.threadRef.slice(own.length))) || isWelcomeThread(user, s.threadRef))
   );
 }
 

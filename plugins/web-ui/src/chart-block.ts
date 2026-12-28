@@ -348,7 +348,7 @@ export class ChartBlock extends LitElement {
       .domain([Math.min(...reach), Math.max(...reach)])
       .nice(5);
     const ticks = value.ticks(5);
-    const tickLabels = format.axis(ticks);
+    const tickLabels = ticks.map(format.axis);
     const groups = spec.stacked ? 1 : spec.series.length;
     const textWidth = (labels: string[]) => Math.max(...labels.map((label) => label.length)) * CHAR_WIDTH + 12;
     const left = horizontal ? Math.min(width * 0.4, textWidth(spec.x)) : textWidth(tickLabels);

@@ -274,19 +274,19 @@ test("a pie draws every slice, past the palette too, and explains an all-zero to
   zero.remove();
 });
 
-test("axis labels keep the precision that tells ticks apart", async () => {
+test("axis labels show each tick's exact value across compact units", async () => {
   const block = await mount(
     fence("chart", {
       type: "line",
       x: ["a", "b"],
-      series: [{ name: "s", values: [1210000, 1290000] }],
+      series: [{ name: "s", values: [870000, 1040000] }],
       locale: "en-US",
     }),
   );
   const labels = [...shadow(block.querySelector("qm-chart")).querySelectorAll('.axis-label[text-anchor="end"]')].map(
     (label) => label.textContent,
   );
-  assert.deepEqual(labels, ["1.2M", "1.22M", "1.24M", "1.26M", "1.28M", "1.3M"]);
+  assert.deepEqual(labels, ["850K", "900K", "950K", "1M", "1.05M"]);
   block.remove();
 });
 

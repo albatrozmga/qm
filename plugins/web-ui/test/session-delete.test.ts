@@ -14,6 +14,8 @@ const row = (id: string, threadRef: string, extra: Record<string, unknown> = {})
   ...extra,
 });
 
+const chat = (n: number) => `web:alex:00000000-0000-4000-8000-00000000000${n}`;
+
 async function sidebar(rows: ReturnType<typeof row>[], onDelete: (id: string) => Response) {
   const removed = new Set<string>();
   const env = await browserEnv({
@@ -56,13 +58,15 @@ test("Delete is offered only for the person's own ordinary web chats", async () 
     row("main", "web:alex:main:personal"),
     row("inbox", "web:alex:inbox"),
     row("home", "web:alex:direct"),
+    row("meeting", "web:alex:meeting:00000000-0000-4000-8000-000000000001"),
     row("app", "web:alex:app-edit:painel"),
     row("slack", "dm:D1", { surface: "slack" }),
-    row("channel", "web:alex:room", { type: "channel", scopeId: "channel:C1" }),
+    row("channel", chat(9), { type: "channel", scopeId: "channel:C1" }),
   ];
-  const { deleteButton, close } = await sidebar([row("own", "web:alex:own"), ...kept], () => Response.json({}));
+  const own = [row("own", chat(1)), row("welcome", `web:alex:welcome:${crypto.randomUUID()}`)];
+  const { deleteButton, close } = await sidebar([...own, ...kept], () => Response.json({}));
   try {
-    assert.ok(deleteButton("own"));
+    for (const { id } of own) assert.ok(deleteButton(id), id);
     for (const { id } of kept) assert.equal(deleteButton(id), undefined, id);
   } finally {
     await close();
@@ -72,7 +76,7 @@ test("Delete is offered only for the person's own ordinary web chats", async () 
 test("Delete asks first, then removes the chat; a refusal keeps it and says why", async () => {
   const calls: string[] = [];
   const { win, deleteButton, ids, close } = await sidebar(
-    [row("a", "web:alex:a"), row("b", "web:alex:b"), row("gone", "web:alex:gone")],
+    [row("a", chat(1)), row("b", chat(2)), row("gone", chat(3))],
     (id) => {
       calls.push(id);
       if (id === "gone") return Response.json({ error: "not_found" }, { status: 404 });
