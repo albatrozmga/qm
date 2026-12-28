@@ -595,7 +595,13 @@ const DELETE_IN_FLIGHT =
 async function deleteSession(ctx: ApiCtx): Promise<void> {
   const principalId = bodyPrincipal(ctx);
   if (!principalId) return;
-  const outcome = await ctx.app.deleteSession(tenantOf(ctx), ctx.params.id!, principalId, async () => true);
+  const outcome = await ctx.app.deleteSession(
+    tenantOf(ctx),
+    ctx.params.id!,
+    principalId,
+    async () => true,
+    ctx.actor?.imp,
+  );
   if (outcome === "deleted") return sendJson(ctx.res, 200, { deleted: true });
   if (outcome === "in_flight") return sendJson(ctx.res, 409, { error: "in_flight", message: `${DELETE_IN_FLIGHT}.` });
   return sendJson(ctx.res, 404, { error: "not_found" });
@@ -1721,7 +1727,7 @@ export const surfaceRoutes: ReadonlyArray<Route<ApiCtx>> = [
     { method: "POST", path: "/v1/sessions/:id/goal/cancel", browser: true, auth: "source", handle: cancelSessionGoal },
     { method: "POST", path: "/v1/sessions/:id/goal/resume", browser: true, auth: "source", handle: resumeSessionGoal },
     { method: "POST", path: "/v1/sessions/:id", browser: true, auth: "source", handle: patchSession },
-    { method: "DELETE", path: "/v1/sessions/:id", browser: "self", auth: "source", handle: deleteSession },
+    { method: "DELETE", path: "/v1/sessions/:id", browser: true, auth: "source", handle: deleteSession },
     { method: "PUT", path: "/v1/scope-pins/:id", browser: true, auth: "either", handle: putScopePin },
     { method: "DELETE", path: "/v1/scope-pins/:id", browser: true, auth: "either", handle: deleteScopePin },
     { method: "PATCH", path: "/v1/memory", browser: true, auth: "source", handle: selfMemory },

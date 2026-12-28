@@ -11,10 +11,12 @@ import { type Core } from "../src/wiring.ts";
 import { buildApp, testCore } from "./support/build-app.ts";
 import type { Session } from "../src/types.ts";
 import { testConfig } from "./support/test-config.ts";
+import { browserImpersonationCookie, browserSessionCookie, browserSessionDeps } from "./support/browser-session.ts";
+import { testTenant } from "./support/test-tenant.ts";
 
 function start(): { base: string; built: Core; close: () => Promise<void> } {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "session-view-patch-")) }));
-  const server = createInsecureTestServer(built.app, testCore(built));
+  const server = createInsecureTestServer(built.app, { ...testCore(built), ...browserSessionDeps });
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
   return { base, built, close: () => new Promise<void>((r) => server.close(() => r())) };
@@ -107,7 +109,7 @@ test("surface session route marks a conversation unread and read", async () => {
   }
 });
 
-test("DELETE /v1/sessions/:id permanently deletes the viewer's own chat and nobody else's", async () => {
+test("DELETE /v1/sessions/:id permanently deletes the viewer's own chat, also for an impersonating admin", async () => {
   const srv = start();
   const remove = (id: string, principalId?: string) =>
     fetch(`${srv.base}/v1/sessions/${id}`, {
@@ -126,6 +128,13 @@ test("DELETE /v1/sessions/:id permanently deletes the viewer's own chat and nobo
     assert.deepEqual(await deleted.json(), { deleted: true });
     assert.equal((await srv.built.sessions.get(id)) ?? null, null);
     assert.equal((await remove(id, "U1")).status, 404);
+
+    const other = await newSession(srv.base, "web:U1:delete-as-admin");
+    const cookie = `${browserSessionCookie("admin-alice")}; ${browserImpersonationCookie("admin-alice", "U1")}`;
+    const headers = { cookie, origin: browserSessionDeps.portalUrl };
+    assert.equal((await fetch(`${srv.base}/api/sessions/${other}`, { method: "DELETE", headers })).status, 200);
+    const event = (await srv.built.auditLog.events(testTenant)).find((e) => e.resource === other);
+    assert.deepEqual([event?.action, event?.impersonatedBy], ["session.delete", "admin-alice"]);
   } finally {
     await srv.close();
   }
