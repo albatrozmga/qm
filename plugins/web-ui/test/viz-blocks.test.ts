@@ -19,8 +19,7 @@ for (const key of [
 }
 const { StableMarkdown } = await import("../src/stable-markdown.ts");
 const { installMarkdownSanitizer } = await import("../src/markdown-sanitize.ts");
-const { cellNumber, columnDecimal, dateKey, delimited } = await import("../src/table-block.ts");
-const { formatter, niceTicks } = await import("../src/viz-format.ts");
+const { columnNumbers } = await import("../src/table-block.ts");
 installMarkdownSanitizer();
 
 async function mount(content: string, streaming = false): Promise<InstanceType<typeof StableMarkdown>> {
@@ -169,34 +168,15 @@ test("finished markdown tables gain sorting that understands Brazilian numbers",
   block.remove();
 });
 
-test("a column decides its decimal separator from its unambiguous cells", () => {
-  assert.equal(columnDecimal(["R$ 1.234.567,89", "R$ 12,00"]), ",");
-  assert.equal(columnDecimal(["$1,500", "$20.50"]), ".");
-  assert.equal(columnDecimal(["0.125", "0.5"]), ".");
-  assert.equal(columnDecimal(["0,125"]), ",");
-  assert.equal(columnDecimal(["R$ 1.000", "R$ 2.000", "R$ 500"]), ",");
-  assert.equal(columnDecimal(["$1,000", "$2,000", "$500"]), ".");
-  assert.equal(cellNumber("R$ 1.234.567,89", ","), 1234567.89);
-  assert.equal(cellNumber("$1,500", "."), 1500);
-  assert.equal(cellNumber("42,5%", ","), 42.5);
-  assert.equal(cellNumber("−3,2", ","), -3.2);
-  assert.equal(cellNumber("(1.000)", ","), -1000);
-  assert.equal(cellNumber("v1.2.3", "."), null);
-  assert.equal(cellNumber("Alfa", ","), null);
-});
-
-test("signed money, scaled amounts and slash dates sort by value", () => {
-  assert.equal(cellNumber("-R$ 1.200,00", ","), -1200);
-  assert.equal(cellNumber("(R$ 1.200,00)", ","), -1200);
-  assert.ok(cellNumber("R$ 1,2 mi", ",")! > cellNumber("R$ 900 mil", ",")!);
-  assert.ok(cellNumber("1.2M", ".")! > cellNumber("900K", ".")!);
-  assert.equal(delimited([["-R$ 1.200,00", "-cmd"]], ";"), "-R$ 1.200,00;'-cmd");
-  const dates = ["25/01/2026", "05/02/2026", "10/01/2026"];
-  assert.deepEqual(
-    dates.toSorted((a, b) => dateKey(dates)!(a) - dateKey(dates)!(b)),
-    ["10/01/2026", "25/01/2026", "05/02/2026"],
-  );
-  assert.equal(dateKey(["10/01/2026", "Alfa"]), null);
+test("a column is numeric only when every cell is a number, in either decimal style", () => {
+  assert.deepEqual(columnNumbers(["R$ 1.234.567,89", "-R$ 12,00"]), [1234567.89, -12]);
+  assert.deepEqual(columnNumbers(["$1,500", "$20.50"]), [1500, 20.5]);
+  assert.deepEqual(columnNumbers(["0.125", "0.5"]), [0.125, 0.5]);
+  assert.deepEqual(columnNumbers(["R$ 1.000", "R$ 500"]), [1000, 500]);
+  assert.deepEqual(columnNumbers(["$1,000", "$500"]), [1000, 500]);
+  assert.deepEqual(columnNumbers(["42,5%", "−3,2%"]), [42.5, -3.2]);
+  for (const cell of ["1 MB", "5 Jan", "Q1 2026", "v1.2.3", "10/01/2026", "Alfa"])
+    assert.equal(columnNumbers(["3", cell]), null, cell);
 });
 
 test("an English money column with a placeholder still sorts numerically", async () => {
@@ -228,37 +208,60 @@ test("a sorted table keeps its order and keyboard access through a re-render", a
   block.remove();
 });
 
-test("axis ticks stay bounded for near-equal, huge and opposite extreme values", () => {
-  for (const [min, max] of [
-    [0.3, 0.30000000000000004],
-    [100, 100.00000000000001],
-    [1e17, 1e17 + 16],
-    [0, 1.7e308],
-    [-1.7e308, 0],
-    [-1e308, 1e308],
+test("an axis spans its values, and a flat or extreme one still draws", async () => {
+  for (const values of [
+    [0, 100],
     [5, 5],
-    [0, 0],
-    [1.7e308, 1.7e308],
-  ] as const) {
-    const ticks = niceTicks(min, max);
-    assert.ok(ticks.length >= 2 && ticks.length <= 51, `${min}..${max} gave ${ticks.length} ticks`);
-    assert.ok(ticks.every(Number.isFinite), `${min}..${max} gave a non-finite tick`);
-    assert.ok(ticks[0]! <= min && ticks.at(-1)! >= max, `${min}..${max} is covered`);
+    [0.3, 0.30000000000000004],
+    [-1.7e308, 0],
+  ]) {
+    const block = await mount(
+      fence("chart", { type: "line", x: ["a", "b"], series: [{ name: "s", values }], locale: "en-US" }),
+    );
+    const root = shadow(block.querySelector("qm-chart"));
+    assert.ok(!/NaN|Infinity/.test(root.querySelector("svg")!.innerHTML), values.join());
+    if (values[1] === 100)
+      assert.deepEqual(
+        [...root.querySelectorAll('.axis-label[text-anchor="end"]')].map((label) => label.textContent),
+        ["0", "20", "40", "60", "80", "100"],
+      );
+    block.remove();
   }
-  assert.deepEqual(niceTicks(0, 100), [0, 20, 40, 60, 80, 100]);
 });
 
-test("a near-flat line chart renders instead of hanging", async () => {
-  const block = await mount(
-    fence("chart", { type: "line", x: ["a", "b"], series: [{ name: "s", values: [0.3, 0.30000000000000004] }] }),
-  );
-  assert.ok(shadow(block.querySelector("qm-chart")).querySelector("svg path"));
+test("stacked bars grow away from zero on both sides, upright or horizontal", async () => {
+  for (const horizontal of [false, true]) {
+    const block = await mount(
+      fence("chart", {
+        type: "bar",
+        stacked: true,
+        horizontal,
+        x: ["a"],
+        series: [3, 2, -4].map((value, index) => ({ name: `s${index}`, values: [value] })),
+      }),
+    );
+    const ends = [...shadow(block.querySelector("qm-chart")).querySelectorAll("path.mark")].map((path) => {
+      const points = path
+        .getAttribute("d")!
+        .match(/-?[\d.]+/g)!
+        .map(Number);
+      const along = points.filter((_, index) => index % 2 === (horizontal ? 0 : 1));
+      return [along[0]!, along.at(-1)!, horizontal ? Math.max(...along) : -Math.min(...along)];
+    });
+    assert.equal(
+      ends[1]![0],
+      horizontal ? ends[0]![2] : -ends[0]![2]!,
+      "the second segment starts where the first ends",
+    );
+    assert.equal(ends[2]![0], ends[0]![0], "the negative segment starts at zero");
+    block.remove();
+  }
+});
+
+test("a currency the browser does not know is reported, not drawn as another", async () => {
+  const block = await mount(fence("chart", { ...premium, currency: "reais" }));
+  assert.match(shadow(block.querySelector("qm-chart")).querySelector(".status")!.textContent!, /reais/);
   block.remove();
-});
-
-test("a lowercase currency code is honored and an unknown one is not shown as reais", () => {
-  assert.match(formatter({ format: "currency", currency: "usd", locale: "en-US" }).full(2), /^\$2\.00$/);
-  assert.equal(formatter({ format: "currency", currency: "reais", locale: "pt-BR" }).full(2), "2");
 });
 
 test("pie charts refuse more than eight slices and explain an all-zero total", async () => {
@@ -272,22 +275,12 @@ test("pie charts refuse more than eight slices and explain an all-zero total", a
   zero.remove();
 });
 
-test("exported cells that look like formulas are made inert, numbers are kept", () => {
-  assert.equal(
-    delimited([['=HYPERLINK("http://x")', "-3,2", "+55 11", "@cmd"]], ";"),
-    `"'=HYPERLINK(""http://x"")";-3,2;'+55 11;'@cmd`,
+test("exported cells are quoted and formulas made inert, while numbers are kept", async () => {
+  const block = await mount(
+    '| Nome | Obs |\n|---|---|\n| Alfa; Ltda | disse "sim" |\n| =1+1 | -3,2 |\n| @cmd | -R$ 1.200,00 |\n| -cmd | +55 11 |',
   );
-});
-
-test("exported text quotes separators, quotes and line breaks", () => {
-  assert.equal(
-    delimited(
-      [
-        ["Nome", "Obs"],
-        ["Alfa; Ltda", 'disse "sim"'],
-      ],
-      ";",
-    ),
-    'Nome;Obs\r\n"Alfa; Ltda";"disse ""sim"""',
-  );
+  const wrapper = block.querySelector("qm-table") as HTMLElement & { delimited(delimiter: string): Promise<string> };
+  const [, ...rows] = (await wrapper.delimited(";")).split("\r\n");
+  assert.deepEqual(rows, ['"Alfa; Ltda";"disse ""sim"""', `"'=1+1";-3,2`, `"'@cmd";-R$ 1.200,00`, `"'-cmd";"'+55 11"`]);
+  block.remove();
 });

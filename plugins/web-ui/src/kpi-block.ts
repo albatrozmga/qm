@@ -5,52 +5,27 @@ interface KpiItem extends FormatSpec {
   label: string;
   value: number | string;
   delta?: number;
-  deltaFormat?: "percent" | "number" | "currency";
+  deltaFormat?: FormatSpec["format"];
   deltaLabel?: string;
   goodWhen?: "up" | "down";
-  hint?: string;
 }
 
-const MAX_ITEMS = 12;
 const DIRECTIONS = ["down", "flat", "up"] as const;
 const ARROWS = { up: "▲", down: "▼", flat: "■" } as const;
 const MEANINGS = { good: "favorable", bad: "unfavorable", "": "unchanged" } as const;
 
-const text = (value: unknown, limit: number): string => String(value ?? "").slice(0, limit);
-
 function parseKpis(source: string): KpiItem[] {
-  const raw = JSON.parse(source.trim()) as unknown;
-  const shared = raw && !Array.isArray(raw) && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-  const list = Array.isArray(raw) ? raw : shared.items;
-  if (!Array.isArray(list) || list.length === 0 || list.length > MAX_ITEMS)
-    throw new Error(`List 1 to ${MAX_ITEMS} indicators, as an array or under "items".`);
-  return list.map((entry: unknown, index) => {
-    const item = { ...shared, ...((entry ?? {}) as Record<string, unknown>) };
-    if (typeof item.label !== "string" || !item.label.trim())
-      throw new Error(`Indicator ${index + 1} needs a "label".`);
-    const value = item.value;
-    if (!(typeof value === "string" || (typeof value === "number" && Number.isFinite(value))))
+  const { items, ...shared } = JSON.parse(source) as { items?: unknown };
+  if (!Array.isArray(items) || items.length === 0) throw new Error(`"items" must list at least one indicator.`);
+  return items.map((entry: Record<string, unknown>, index) => {
+    const item = { ...shared, ...entry } as Partial<KpiItem>;
+    const { label, value, delta } = item;
+    if (!label) throw new Error(`Indicator ${index + 1} needs a "label".`);
+    if (typeof value !== "string" && !Number.isFinite(value))
       throw new Error(`Indicator ${index + 1} needs a numeric or text "value".`);
-    const delta = item.delta;
-    if (delta !== undefined && (typeof delta !== "number" || !Number.isFinite(delta)))
+    if (delta !== undefined && !Number.isFinite(delta))
       throw new Error(`Indicator ${index + 1} has a "delta" that is not a number.`);
-    return {
-      label: text(item.label, 60),
-      value: typeof value === "string" ? text(value, 40) : value,
-      ...(delta !== undefined ? { delta } : {}),
-      ...(item.format === "percent" || item.format === "currency" || item.format === "number"
-        ? { format: item.format }
-        : {}),
-      ...(item.deltaFormat === "percent" || item.deltaFormat === "currency" || item.deltaFormat === "number"
-        ? { deltaFormat: item.deltaFormat }
-        : {}),
-      ...(typeof item.currency === "string" ? { currency: item.currency } : {}),
-      ...(typeof item.decimals === "number" ? { decimals: item.decimals } : {}),
-      ...(typeof item.locale === "string" ? { locale: item.locale } : {}),
-      ...(typeof item.deltaLabel === "string" ? { deltaLabel: text(item.deltaLabel, 60) } : {}),
-      ...(item.goodWhen === "down" || item.goodWhen === "up" ? { goodWhen: item.goodWhen } : {}),
-      ...(typeof item.hint === "string" ? { hint: text(item.hint, 120) } : {}),
-    };
+    return item as KpiItem;
   });
 }
 
@@ -100,7 +75,6 @@ export class KpiBlock extends LitElement {
       min-width: 0;
     }
     .label,
-    .hint,
     .status,
     summary {
       color: var(--ink-muted);
@@ -163,9 +137,9 @@ export class KpiBlock extends LitElement {
 
   protected render(): TemplateResult {
     if (this.pending) return html`<p class="status" role="status">Indicators will render when the reply finishes.</p>`;
-    let items: KpiItem[];
+    let cards: TemplateResult[];
     try {
-      items = parseKpis(this.code);
+      cards = parseKpis(this.code).map((item) => this.card(item));
     } catch (error) {
       return html`<p class="status" role="status">
           Unable to render these indicators: ${error instanceof Error ? error.message : "invalid spec"}
@@ -175,7 +149,7 @@ export class KpiBlock extends LitElement {
           <pre><code>${this.code}</code></pre>
         </details>`;
     }
-    return html`<div class="grid">${items.map((item) => this.card(item))}</div>`;
+    return html`<div class="grid">${cards}</div>`;
   }
 
   private card(item: KpiItem): TemplateResult {
@@ -195,7 +169,7 @@ export class KpiBlock extends LitElement {
     return html`<div class="card">
       <div class="label">${item.label}</div>
       <div class="value">${value}</div>
-      ${delta} ${item.hint ? html`<div class="hint">${item.hint}</div>` : nothing}
+      ${delta}
     </div>`;
   }
 }

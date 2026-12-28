@@ -87,6 +87,10 @@ export function installFakeDocker(daemonPort: number): FakeDocker {
         const name = rest[rest.length - 1]!;
         const c = containers.get(name);
         if (!c) return fail(`Error: No such object: ${name}`);
+        if (rest.some((arg) => arg.includes("NetworkSettings.Ports")))
+          return ok(
+            JSON.stringify(c.running ? { "8080/tcp": [{ HostIp: "127.0.0.1", HostPort: `${daemonPort}` }] } : {}),
+          );
         return ok(
           JSON.stringify([c.running, c.imageId, c.args.includes("--cap-drop=CAP_NET_RAW") ? ["CAP_NET_RAW"] : []]),
         );
@@ -157,11 +161,6 @@ export function installFakeDocker(daemonPort: number): FakeDocker {
         const name = rest[rest.length - 1]!;
         containers.delete(name);
         return ok(name);
-      }
-      case "port": {
-        const c = containers.get(rest[0]!);
-        if (!c || !c.running) return fail("Error: No such container or not running");
-        return ok(`127.0.0.1:${daemonPort}`);
       }
       default:
         return fail(`fake docker: unsupported command ${cmd}`);

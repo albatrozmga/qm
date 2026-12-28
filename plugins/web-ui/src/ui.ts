@@ -291,6 +291,12 @@ export function attachmentGallery<T>(
   </div>`;
 }
 
+export function downloadText(fileName: string, text: string, type = "text/plain"): void {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  Object.assign(document.createElement("a"), { href: url, download: fileName }).click();
+  setTimeout(() => URL.revokeObjectURL(url));
+}
+
 const copyFeedback = new WeakMap<HTMLButtonElement, ReturnType<typeof setTimeout>>();
 
 export async function copyText(text: string, btn?: HTMLButtonElement): Promise<void> {

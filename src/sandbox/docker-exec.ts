@@ -43,3 +43,15 @@ export async function dockerContainerNetworks(dexec: DockerExec, container: stri
     .find(([name]) => name === container);
   return row ? (row[1] ?? "").split(",").filter(Boolean) : null;
 }
+
+export async function dockerPublishedPort(
+  dexec: DockerExec,
+  container: string,
+  containerPort: number,
+): Promise<number | null> {
+  const listed = await dexec(["inspect", "--format", "{{json .NetworkSettings.Ports}}", container]);
+  if (listed.code !== 0) throw new Error(`docker inspect ${container} failed: ${listed.stderr.trim()}`);
+  const ports = JSON.parse(listed.stdout) as Record<string, Array<{ HostPort: string }> | null>;
+  const published = ports[`${containerPort}/tcp`]?.[0];
+  return published ? Number(published.HostPort) : null;
+}

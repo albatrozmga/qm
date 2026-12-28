@@ -7,6 +7,7 @@ const row = (id: string, threadRef: string, extra: Record<string, unknown> = {})
   threadRef,
   type: "dm",
   scopeId: "personal:alex",
+  surface: "web",
   title: `Chat ${id}`,
   createdAt: 1,
   lastActivityAt: 1,
@@ -55,7 +56,7 @@ test("Delete is offered only for the person's own ordinary web chats", async () 
     row("main", "web:alex:main:personal"),
     row("inbox", "web:alex:inbox"),
     row("app", "web:alex:app-edit:painel"),
-    row("slack", "dm:D1"),
+    row("slack", "dm:D1", { surface: "slack" }),
     row("channel", "web:alex:room", { type: "channel", scopeId: "channel:C1" }),
   ];
   const { deleteButton, close } = await sidebar([row("own", "web:alex:own"), ...kept], () => Response.json({}));

@@ -1577,7 +1577,8 @@ function deletableChat(s: CoreSession): boolean {
   return (
     s.type === "dm" &&
     s.scopeId === appState.me?.personalScope &&
-    s.threadRef.startsWith("web:") &&
+    surfaceOf(s) === "web" &&
+    !s.parentSessionId &&
     s.threadRef !== `web:${user}:inbox` &&
     !s.meetingId &&
     !appEditSlug(s.threadRef, user) &&

@@ -26,8 +26,8 @@ People who sign in to QM with Microsoft are usually connected already.
 
 A `401` means the token was rejected: have them reconnect. A `403` naming a permission means
 the app registration lacks it (the connector asks for `Mail.ReadWrite`, `Mail.Send`,
-`Calendars.ReadWrite`, `Files.ReadWrite.All`, `Sites.Read.All` and `Tasks.ReadWrite`). People who
-connected before a permission was added get it by reconnecting.
+`Calendars.ReadWrite`, `Files.ReadWrite.All`, `Sites.Read.All` and `Tasks.ReadWrite`). Once it
+has it, reconnecting picks it up.
 
 Check who is connected first when anything looks wrong:
 

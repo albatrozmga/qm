@@ -3,7 +3,7 @@ import "./mermaid-block.ts";
 import "./draft-card.ts";
 import "./chart-block.ts";
 import "./kpi-block.ts";
-import { tableSignature } from "./table-block.ts";
+import { TableBlock } from "./table-block.ts";
 import { MarkdownBlock } from "@mariozechner/mini-lit/dist/MarkdownBlock.js";
 import "@mariozechner/mini-lit/dist/CodeBlock.js";
 import { ReactiveElement, render, type PropertyValues } from "lit";
@@ -192,21 +192,21 @@ export class StableMarkdown extends ReactiveElement {
       }
       if (!this.isStreaming)
         for (const table of target.querySelectorAll("table")) {
-          const wrapper = document.createElement("qm-table");
-          wrapper.dataset.source = tableSignature(table);
-          table.replaceWith(wrapper);
-          wrapper.append(table);
+          const frame = table.closest(".overflow-x-auto") ?? table;
+          const wrapper = document.createElement("qm-table") as TableBlock;
+          wrapper.source = table.outerHTML;
+          frame.replaceWith(wrapper);
+          wrapper.append(frame);
         }
       const animate = this.isStreaming && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
       this.prepareFades(target, animate);
       morphdom(this, target, {
         childrenOnly: true,
         onBeforeElUpdated: (current, next) => {
-          if (
-            current.localName === "qm-table" &&
-            current.getAttribute("data-source") === next.getAttribute("data-source")
-          )
-            return false;
+          if (current instanceof TableBlock && next instanceof TableBlock) {
+            if (current.source === next.source) return false;
+            current.source = next.source;
+          }
           if (SOURCE_ELEMENTS.includes(current.localName)) {
             for (const name of ["code", "language", "pending", "text"]) {
               const value = next.getAttribute(name);

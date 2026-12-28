@@ -10,7 +10,13 @@ import { shq } from "../util/shell.ts";
 import { commandScript, WORKSPACE_BASENAME } from "./sandbox-env.ts";
 import { createExecProcessSessions, type ExecProcessIo } from "./exec-process-session.ts";
 import { createExecExport, createExecFileOps, posixJoin } from "./exec-file-ops.ts";
-import { dockerContainerNetworks, ensureDockerNetwork, spawnDockerExec, type DockerExec } from "./docker-exec.ts";
+import {
+  dockerContainerNetworks,
+  dockerPublishedPort,
+  ensureDockerNetwork,
+  spawnDockerExec,
+  type DockerExec,
+} from "./docker-exec.ts";
 import {
   ephemeralCredLinkPaths,
   ephemeralCredLinkScript,
@@ -181,14 +187,8 @@ export function createLocalSandbox(opts: LocalSandboxOptions = {}): Sandbox {
   async function resolvePort(name: string): Promise<number> {
     const cached = portByName.get(name);
     if (cached) return cached;
-    const r = await dexec(["port", name, `${AGENT_PORT}/tcp`]);
-    const m = r.stdout
-      .split("\n")[0]
-      ?.trim()
-      .match(/:(\d+)$/);
-    if (r.code !== 0 || !m)
-      throw new Error(`local sandbox ${name}: cannot resolve agent port: ${r.stderr.trim() || r.stdout.trim()}`);
-    const port = Number(m[1]);
+    const port = await dockerPublishedPort(dexec, name, AGENT_PORT);
+    if (port === null) throw new Error(`local sandbox ${name}: no published agent port`);
     portByName.set(name, port);
     return port;
   }

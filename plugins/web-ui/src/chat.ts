@@ -190,6 +190,7 @@ import {
   brandName,
   chipBadge,
   copyText,
+  downloadText,
   formatBytes,
   relTime,
   sheenLabel,
@@ -3781,12 +3782,6 @@ export function createChatSurface(
       <pre class="tool-payload-body">${oversized ? text.slice(0, INLINE_PAYLOAD_CHARS) : text}</pre>
       ${foot === nothing ? nothing : html`<div class="code-card-foot">${foot}</div>`}
     </div>`;
-  }
-
-  function downloadText(fileName: string, text: string): void {
-    const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
-    Object.assign(document.createElement("a"), { href: url, download: fileName }).click();
-    setTimeout(() => URL.revokeObjectURL(url));
   }
 
   function toolDisclosure(

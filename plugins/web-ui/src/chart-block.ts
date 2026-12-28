@@ -1,5 +1,7 @@
 import { LitElement, css, html, nothing, svg, type PropertyValues, type TemplateResult } from "lit";
-import { formatter, niceTicks, type FormatSpec, type Formatter } from "./viz-format.ts";
+import { scaleBand, scaleLinear, type ScaleBand, type ScaleLinear } from "d3-scale";
+import { arc, area, line, pie, stack, stackOffsetDiverging, stackOffsetNone, type PieArcDatum } from "d3-shape";
+import { formatter, parseFormat, type FormatSpec, type Formatter } from "./viz-format.ts";
 
 type ChartType = "bar" | "line" | "area" | "pie" | "donut";
 
@@ -8,7 +10,12 @@ interface Series {
   values: Array<number | null>;
 }
 
-export interface ChartSpec extends FormatSpec {
+interface Span {
+  from: number;
+  to: number;
+}
+
+interface ChartSpec extends FormatSpec {
   type: ChartType;
   title?: string;
   subtitle?: string;
@@ -20,81 +27,76 @@ export interface ChartSpec extends FormatSpec {
 }
 
 const TYPES: readonly ChartType[] = ["bar", "line", "area", "pie", "donut"];
-const MAX_SERIES = 8;
-const MAX_POINTS = 200;
+const PALETTE_SIZE = 8;
 const DEFAULT_WIDTH = 640;
+const PLOT_HEIGHT = 270;
+const CHAR_WIDTH = 6.5;
 const PIE_SIZE = 240;
 
-const text = (value: unknown, limit = 120): string => String(value ?? "").slice(0, limit);
+const color = (index: number): string => `var(--s${index + 1})`;
+const isRound = (type: ChartType): boolean => type === "pie" || type === "donut";
+const clip = (label: string, length: number): string =>
+  label.length > length ? `${label.slice(0, length - 1)}…` : label;
 
 function parseChart(source: string): ChartSpec {
-  const raw = JSON.parse(source.trim()) as Record<string, unknown>;
-  if (!raw || typeof raw !== "object") throw new Error("The chart spec must be a JSON object.");
+  const raw = JSON.parse(source) as Record<string, unknown>;
   const type = raw.type as ChartType;
   if (!TYPES.includes(type)) throw new Error(`"type" must be one of ${TYPES.join(", ")}.`);
-  if (!Array.isArray(raw.x) || raw.x.length === 0 || raw.x.length > MAX_POINTS)
-    throw new Error(`"x" must list 1 to ${MAX_POINTS} labels.`);
-  const x = raw.x.map((label) => text(label, 60));
-  if (!Array.isArray(raw.series) || raw.series.length === 0 || raw.series.length > MAX_SERIES)
-    throw new Error(`"series" must hold 1 to ${MAX_SERIES} series.`);
-  const series = raw.series.map((entry: unknown, index): Series => {
-    const item = (entry ?? {}) as Record<string, unknown>;
-    if (!Array.isArray(item.values) || item.values.length !== x.length)
+  if (!Array.isArray(raw.x) || raw.x.length === 0) throw new Error(`"x" must list at least one label.`);
+  const x = raw.x.map(String);
+  if (!Array.isArray(raw.series) || raw.series.length === 0 || raw.series.length > PALETTE_SIZE)
+    throw new Error(`"series" must hold 1 to ${PALETTE_SIZE} series, one per color.`);
+  const series = raw.series.map(({ name, values }: { name?: unknown; values?: unknown }, index): Series => {
+    if (!Array.isArray(values) || values.length !== x.length)
       throw new Error(`Series ${index + 1} needs exactly one value per "x" label.`);
-    const values = item.values.map((value) => {
-      if (value === null) return null;
-      if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > 1e300)
-        throw new Error(`Series ${index + 1} has a value that is not a usable number.`);
-      return value;
-    });
-    return { name: text(item.name ?? `Series ${index + 1}`, 60), values };
+    if (values.some((value) => value !== null && !Number.isFinite(value)))
+      throw new Error(`Series ${index + 1} has a value that is not a number.`);
+    return { name: String(name ?? `Series ${index + 1}`), values };
   });
-  if ((type === "pie" || type === "donut") && series.length !== 1)
-    throw new Error("A pie or donut chart takes exactly one series.");
-  if ((type === "pie" || type === "donut") && series[0]!.values.some((value) => (value ?? 0) < 0))
-    throw new Error("A pie or donut chart cannot show negative values.");
-  if ((type === "pie" || type === "donut") && x.length > MAX_SERIES)
-    throw new Error(`A pie or donut chart shows at most ${MAX_SERIES} slices; fold the smallest into "Other".`);
+  if (isRound(type)) {
+    if (series.length !== 1) throw new Error("A pie or donut chart takes exactly one series.");
+    if (series[0]!.values.some((value) => (value ?? 0) < 0))
+      throw new Error("A pie or donut chart cannot show negative values.");
+    if (x.length > PALETTE_SIZE)
+      throw new Error(`A pie or donut chart shows at most ${PALETTE_SIZE} slices; fold the smallest into "Other".`);
+  }
   return {
+    ...parseFormat(raw),
     type,
     x,
     series,
-    ...(raw.title !== undefined ? { title: text(raw.title) } : {}),
-    ...(raw.subtitle !== undefined ? { subtitle: text(raw.subtitle, 200) } : {}),
-    ...(raw.source !== undefined ? { source: text(raw.source, 200) } : {}),
-    ...(raw.stacked === true ? { stacked: true } : {}),
-    ...(raw.horizontal === true ? { horizontal: true } : {}),
-    ...(raw.format === "percent" || raw.format === "currency" || raw.format === "number" ? { format: raw.format } : {}),
-    ...(typeof raw.currency === "string" ? { currency: raw.currency } : {}),
-    ...(typeof raw.decimals === "number" ? { decimals: raw.decimals } : {}),
-    ...(typeof raw.locale === "string" ? { locale: raw.locale } : {}),
+    stacked: raw.stacked === true,
+    horizontal: raw.horizontal === true && type === "bar",
+    ...(raw.title ? { title: String(raw.title) } : {}),
+    ...(raw.subtitle ? { subtitle: String(raw.subtitle) } : {}),
+    ...(raw.source ? { source: String(raw.source) } : {}),
   };
 }
 
-function barPath(x: number, y0: number, y1: number, width: number, round: boolean): string {
-  const height = Math.abs(y1 - y0);
-  const r = round ? Math.min(4, height, width / 2) : 0;
-  if (y1 <= y0)
-    return `M${x},${y0}V${y1 + r}Q${x},${y1} ${x + r},${y1}H${x + width - r}Q${x + width},${y1} ${x + width},${y1 + r}V${y0}Z`;
-  return `M${x},${y0}V${y1 - r}Q${x},${y1} ${x + r},${y1}H${x + width - r}Q${x + width},${y1} ${x + width},${y1 - r}V${y0}Z`;
+function seriesSpans(spec: ChartSpec): Array<Array<Span | null>> {
+  const layers =
+    spec.stacked && spec.type !== "line"
+      ? stack<number, number>()
+          .keys(spec.series.keys())
+          .value((i, s) => spec.series[s]!.values[i] ?? 0)
+          .offset(spec.type === "bar" ? stackOffsetDiverging : stackOffsetNone)(spec.x.keys())
+      : null;
+  return spec.series.map((series, s) =>
+    series.values.map((value, i) => {
+      if (value === null) return null;
+      if (!layers) return { from: 0, to: value };
+      const [start, end] = layers[s]![i]!;
+      return spec.type === "bar" && value < 0 ? { from: end, to: start } : { from: start, to: end };
+    }),
+  );
 }
 
-function hbarPath(y: number, x0: number, x1: number, height: number, round: boolean): string {
-  const length = Math.abs(x1 - x0);
-  const r = round ? Math.min(4, length, height / 2) : 0;
-  if (x1 >= x0)
-    return `M${x0},${y}H${x1 - r}Q${x1},${y} ${x1},${y + r}V${y + height - r}Q${x1},${y + height} ${x1 - r},${y + height}H${x0}Z`;
-  return `M${x0},${y}H${x1 + r}Q${x1},${y} ${x1},${y + r}V${y + height - r}Q${x1},${y + height} ${x1 + r},${y + height}H${x0}Z`;
-}
-
-function arcPath(cx: number, cy: number, outer: number, inner: number, start: number, end: number): string {
-  const sweep = end - start;
-  if (sweep >= Math.PI * 2 - 1e-6) end = start + Math.PI * 2 - 1e-4;
-  const large = end - start > Math.PI ? 1 : 0;
-  const point = (radius: number, angle: number) => `${cx + radius * Math.sin(angle)},${cy - radius * Math.cos(angle)}`;
-  const outerArc = `M${point(outer, start)}A${outer},${outer} 0 ${large} 1 ${point(outer, end)}`;
-  if (inner <= 0) return `${outerArc}L${cx},${cy}Z`;
-  return `${outerArc}L${point(inner, end)}A${inner},${inner} 0 ${large} 0 ${point(inner, start)}Z`;
+function barPath({ from, to }: Span, across: number, thickness: number, rounded: boolean, horizontal: boolean): string {
+  const r = rounded ? Math.min(4, Math.abs(to - from), thickness / 2) : 0;
+  const shoulder = to - Math.sign(to - from) * r;
+  const far = across + thickness;
+  const p = (along: number, side: number) => (horizontal ? `${along},${side}` : `${side},${along}`);
+  return `M${p(from, across)}L${p(shoulder, across)}Q${p(to, across)} ${p(to, across + r)}L${p(to, far - r)}Q${p(to, far)} ${p(shoulder, far)}L${p(from, far)}Z`;
 }
 
 export class ChartBlock extends LitElement {
@@ -272,7 +274,7 @@ export class ChartBlock extends LitElement {
     if (typeof ResizeObserver === "function") {
       this.resizeObserver = new ResizeObserver(([entry]) => {
         const measured = Math.round(entry?.contentRect.width ?? 0);
-        if (measured > 0) this.width = Math.max(280, Math.min(960, measured));
+        if (measured > 0) this.width = measured;
       });
       this.resizeObserver.observe(this);
     }
@@ -296,8 +298,10 @@ export class ChartBlock extends LitElement {
   protected render(): TemplateResult {
     if (this.pending) return html`<p class="status" role="status">Chart will render when the reply finishes.</p>`;
     let spec: ChartSpec;
+    let format: Formatter;
     try {
       spec = parseChart(this.code);
+      format = formatter(spec);
     } catch (error) {
       return html`<p class="status" role="status">
           Unable to render this chart: ${error instanceof Error ? error.message : "invalid spec"}
@@ -307,12 +311,9 @@ export class ChartBlock extends LitElement {
           <pre><code>${this.code}</code></pre>
         </details>`;
     }
-    const format = formatter(spec);
-    const pie = spec.type === "pie" || spec.type === "donut";
-    let legend: Array<{ label: string; color: string }> = [];
-    if (pie) legend = spec.x.map((label, index) => ({ label, color: `var(--s${(index % MAX_SERIES) + 1})` }));
-    else if (spec.series.length > 1)
-      legend = spec.series.map((series, index) => ({ label: series.name, color: `var(--s${index + 1})` }));
+    let legend: string[] = [];
+    if (isRound(spec.type)) legend = spec.x;
+    else if (spec.series.length > 1) legend = spec.series.map((series) => series.name);
     return html`<figure aria-label=${spec.title ?? "Chart"}>
       ${spec.title ? html`<div class="title">${spec.title}</div>` : nothing}
       ${spec.subtitle ? html`<div class="subtitle">${spec.subtitle}</div>` : nothing}
@@ -320,13 +321,13 @@ export class ChartBlock extends LitElement {
         legend.length
           ? html`<div class="legend">
               ${legend.map(
-                (entry) => html`<span><i class="swatch" style="background:${entry.color}"></i>${entry.label}</span>`,
+                (label, i) => html`<span><i class="swatch" style="background:${color(i)}"></i>${label}</span>`,
               )}
             </div>`
           : nothing
       }
       <div class="plot ${this.hover >= 0 ? "dim" : ""}" @pointerleave=${() => (this.hover = -1)}>
-        ${this.plot(spec, format, pie)} ${this.tooltip(spec, format)}
+        ${isRound(spec.type) ? this.round(spec, format) : this.cartesian(spec, format)} ${this.tooltip(spec, format)}
       </div>
       ${spec.source ? html`<div class="source">${spec.source}</div>` : nothing}
       <details>
@@ -336,227 +337,150 @@ export class ChartBlock extends LitElement {
     </figure>`;
   }
 
-  private plot(spec: ChartSpec, format: Formatter, pie: boolean): TemplateResult {
-    if (pie) return this.pie(spec, format);
-    if (spec.type === "bar" && spec.horizontal) return this.hbars(spec, format);
-    return this.cartesian(spec, format);
+  private cartesian(spec: ChartSpec, format: Formatter): TemplateResult {
+    const { width } = this;
+    const { horizontal = false } = spec;
+    const spans = seriesSpans(spec);
+    const drawn = spans.flat().filter((span) => span !== null);
+    const reach = drawn.flatMap((span) => (spec.type === "line" ? [span.to] : [span.from, span.to]));
+    const value = scaleLinear()
+      .domain([Math.min(...reach), Math.max(...reach)])
+      .nice(5);
+    const ticks = value.ticks(5);
+    const groups = spec.stacked ? 1 : spec.series.length;
+    const textWidth = (labels: string[]) => Math.max(...labels.map((label) => label.length)) * CHAR_WIDTH + 12;
+    const left = horizontal ? Math.min(width * 0.4, textWidth(spec.x)) : textWidth(ticks.map(format.axis));
+    const right = width - (horizontal ? 36 : 8);
+    const top = horizontal ? 0 : 10;
+    const bottom = horizontal ? spec.x.length * Math.max(24, groups * 14 + 10) : PLOT_HEIGHT;
+    const height = bottom + 26;
+    value.range(horizontal ? [left, right] : [bottom, top]);
+    const slot = scaleBand<number>()
+      .domain(spec.x.keys())
+      .range(horizontal ? [top, bottom] : [left, right]);
+    const step = slot.bandwidth();
+    const middle = (i: number) => slot(i)! + step / 2;
+    const every = horizontal ? 1 : Math.ceil(64 / step);
+    return html`<svg viewBox="0 0 ${width} ${height}" role="img" aria-label=${this.summary(spec, format)}>
+      ${ticks.map((tick) =>
+        horizontal
+          ? svg`<line class="grid" x1=${value(tick)} x2=${value(tick)} y1=${top} y2=${bottom}></line>
+            <text class="axis-label" x=${value(tick)} y=${bottom + 18} text-anchor="middle">${format.axis(tick)}</text>`
+          : svg`<line class="grid" x1=${left} x2=${right} y1=${value(tick)} y2=${value(tick)}></line>
+            <text class="axis-label" x=${left - 8} y=${value(tick) + 4} text-anchor="end">${format.axis(tick)}</text>`,
+      )}
+      ${spec.type === "bar" ? this.bars(spans, spec, value, slot, groups) : this.lines(spans, spec, value, middle)}
+      ${spec.x.map((label, i) => {
+        if (i % every) return nothing;
+        return horizontal
+          ? svg`<text class="axis-label" x=${left - 8} y=${middle(i) + 4} text-anchor="end">${clip(label, Math.floor(left / CHAR_WIDTH))}</text>`
+          : svg`<text class="axis-label" x=${middle(i)} y=${bottom + 17} text-anchor="middle">${clip(label, 14)}</text>`;
+      })}
+      ${spec.x.map((_, i) =>
+        horizontal
+          ? svg`<rect x="0" y=${slot(i)!} width=${width} height=${step} fill="transparent" @pointerenter=${() => (this.hover = i)}></rect>`
+          : svg`<rect x=${slot(i)!} y=${top} width=${step} height=${bottom - top} fill="transparent" @pointerenter=${() => (this.hover = i)}></rect>`,
+      )}
+    </svg>`;
   }
 
-  private stackedTotals(spec: ChartSpec): number[] {
-    return spec.x.map((_, i) => spec.series.reduce((sum, series) => sum + (series.values[i] ?? 0), 0));
-  }
-
-  private domain(spec: ChartSpec): number[] {
-    const stack = spec.stacked && spec.type !== "line";
-    const values = stack
-      ? spec.x.flatMap((_, i) => {
-          let positive = 0;
-          let negative = 0;
-          for (const series of spec.series) {
-            const value = series.values[i] ?? 0;
-            if (value >= 0) positive += value;
-            else negative += value;
-          }
-          return [positive, negative];
-        })
-      : spec.series.flatMap((series) => series.values.filter((value): value is number => value !== null));
-    const includeZero = spec.type !== "line";
-    return niceTicks(
-      Math.min(...values, ...(includeZero ? [0] : [])),
-      Math.max(...values, ...(includeZero ? [0] : [])),
+  private bars(
+    spans: Array<Array<Span | null>>,
+    spec: ChartSpec,
+    value: (v: number) => number,
+    slot: ScaleBand<number>,
+    groups: number,
+  ): TemplateResult[] {
+    const breadth = Math.min(slot.bandwidth() * 0.72, groups * 40);
+    const group = scaleBand<number>()
+      .domain(Array.from({ length: groups }, (_, g) => g))
+      .range([(slot.bandwidth() - breadth) / 2, (slot.bandwidth() + breadth) / 2])
+      .paddingInner(0.08);
+    return spans.flatMap((row, s) =>
+      row.flatMap((span, i) => {
+        if (!span) return [];
+        const outermost = spans.every(
+          (other) =>
+            !other[i] || Math.sign(other[i].to) !== Math.sign(span.to) || Math.abs(other[i].to) <= Math.abs(span.to),
+        );
+        const path = barPath(
+          { from: value(span.from), to: value(span.to) },
+          slot(i)! + group(spec.stacked ? 0 : s)!,
+          group.bandwidth(),
+          !spec.stacked || outermost,
+          spec.horizontal === true,
+        );
+        return [
+          svg`<path class="mark ${this.hover === i ? "on" : ""}" d=${path} fill=${color(s)} stroke="var(--surface)"></path>`,
+        ];
+      }),
     );
   }
 
-  private cartesian(spec: ChartSpec, format: Formatter): TemplateResult {
-    const ticks = this.domain(spec);
-    const lo = ticks[0]!;
-    const hi = ticks.at(-1)!;
-    const width = this.width;
-    const height = Math.round(Math.min(300, Math.max(200, width * 0.55)));
-    const labelWidth = Math.max(...ticks.map((tick) => format.axis(tick).length)) * 6.5 + 10;
-    const left = Math.min(110, labelWidth);
-    const top = 10;
-    const bottom = height - 26;
-    const right = width - 8;
-    const n = spec.x.length;
-    const band = (right - left) / n;
-    const y = (value: number) => bottom - ((value - lo) / (hi - lo || 1)) * (bottom - top);
-    const cx = (i: number) => left + band * (i + 0.5);
-    const every = Math.max(1, Math.ceil(n / Math.floor((right - left) / 64)));
-    const marks: TemplateResult[] = [];
-    if (spec.type === "bar") {
-      const k = spec.stacked ? 1 : spec.series.length;
-      const groupWidth = Math.min(band * 0.72, k * 40);
-      const barWidth = Math.max(2, (groupWidth - (k - 1) * 2) / k);
-      spec.x.forEach((_, i) => {
-        let positive = 0;
-        let negative = 0;
-        const lastPositive = spec.series.findLastIndex((series) => (series.values[i] ?? 0) > 0);
-        const lastNegative = spec.series.findLastIndex((series) => (series.values[i] ?? 0) < 0);
-        spec.series.forEach((series, s) => {
-          const value = series.values[i];
-          if (value === null) return;
-          let from = 0;
-          let to = value;
-          let x = cx(i) - groupWidth / 2 + s * (barWidth + 2);
-          let round = true;
-          if (spec.stacked) {
-            x = cx(i) - barWidth / 2;
-            from = value >= 0 ? positive : negative;
-            to = from + value;
-            if (value >= 0) positive = to;
-            else negative = to;
-            round = s === (value >= 0 ? lastPositive : lastNegative);
-          }
-          const gap = spec.stacked && from !== 0 ? Math.sign(value) : 0;
-          const y0 = y(from) - gap;
-          marks.push(
-            svg`<path class="mark ${this.hover === i ? "on" : ""}" d=${barPath(x, y0, y(to), barWidth, round)} fill="var(--s${s + 1})"></path>`,
-          );
-        });
-      });
-    } else {
-      const totals = Array.from({ length: n }, () => 0);
-      spec.series.forEach((series, s) => {
-        const baseline = y(Math.max(lo, 0));
-        const points: Array<[number, number, number] | null> = series.values.map((value, i) => {
-          if (value === null) return null;
-          if (spec.type === "area" && spec.stacked) {
-            const below = totals[i]!;
-            totals[i]! += value;
-            return [cx(i), y(totals[i]!), y(below)];
-          }
-          return [cx(i), y(value), baseline];
-        });
-        const segments: Array<Array<[number, number, number]>> = [[]];
-        for (const point of points) {
-          if (point) segments.at(-1)!.push(point);
-          else if (segments.at(-1)!.length) segments.push([]);
-        }
-        for (const segment of segments.filter((part) => part.length)) {
-          const line = segment.map(([px, py], j) => `${j ? "L" : "M"}${px},${py}`).join("");
-          if (spec.type === "area")
-            marks.push(
-              svg`<path d=${`${line}${[...segment]
-                .reverse()
-                .map(([px, , base]) => `L${px},${base}`)
-                .join("")}Z`} fill="var(--s${s + 1})" fill-opacity="0.16"></path>`,
-            );
-          marks.push(
-            svg`<path d=${line} fill="none" stroke="var(--s${s + 1})" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"></path>`,
-          );
-        }
-        if (n <= 24 || this.hover >= 0)
-          points.forEach((point, i) => {
-            if (!point || (n > 24 && i !== this.hover)) return;
-            marks.push(
-              svg`<circle cx=${point[0]} cy=${point[1]} r=${this.hover === i ? 5 : 4} fill="var(--s${s + 1})" stroke="var(--surface)" stroke-width="2"></circle>`,
-            );
-          });
-      });
-    }
-    return html`<svg viewBox="0 0 ${width} ${height}" role="img" aria-label=${this.summary(spec, format)}>
-      ${ticks.map(
-        (tick) => svg`<line class="grid" x1=${left} x2=${right} y1=${y(tick)} y2=${y(tick)}></line>
-          <text class="axis-label" x=${left - 8} y=${y(tick) + 4} text-anchor="end">${format.axis(tick)}</text>`,
-      )}
-      ${
-        spec.type !== "bar" && this.hover >= 0
-          ? svg`<line x1=${cx(this.hover)} x2=${cx(this.hover)} y1=${top} y2=${bottom} stroke="var(--ink-muted)" stroke-dasharray="3 3"></line>`
-          : nothing
-      }
-      ${marks}
-      ${spec.x.map((label, i) =>
-        i % every
-          ? nothing
-          : svg`<text class="axis-label" x=${cx(i)} y=${bottom + 17} text-anchor="middle">${label.length > 14 ? `${label.slice(0, 13)}…` : label}</text>`,
-      )}
-      ${spec.x.map(
-        (_, i) =>
-          svg`<rect x=${left + band * i} y=${top} width=${band} height=${bottom - top} fill="transparent" @pointerenter=${() => (this.hover = i)}></rect>`,
-      )}
-    </svg>`;
+  private lines(
+    spans: Array<Array<Span | null>>,
+    spec: ChartSpec,
+    value: ScaleLinear<number, number>,
+    middle: (i: number) => number,
+  ): TemplateResult[] {
+    const everyPoint = spec.x.length <= 24;
+    const [low] = value.domain() as [number, number];
+    const x = (_: Span | null, i: number) => middle(i);
+    const y = (span: Span | null) => value(span!.to);
+    const present = (span: Span | null) => span !== null;
+    const outline = line<Span | null>().defined(present).x(x).y(y);
+    const fill = area<Span | null>()
+      .defined(present)
+      .x(x)
+      .y0((span) => value(Math.max(low, span!.from)))
+      .y1(y);
+    const [top, bottom] = [value.range()[1]!, value.range()[0]!];
+    const guide =
+      this.hover < 0
+        ? []
+        : [
+            svg`<line x1=${middle(this.hover)} x2=${middle(this.hover)} y1=${top} y2=${bottom} stroke="var(--ink-muted)" stroke-dasharray="3 3"></line>`,
+          ];
+    return [
+      ...guide,
+      ...spans.map(
+        (row, s) => svg`
+          ${spec.type === "area" ? svg`<path d=${fill(row)!} fill=${color(s)} fill-opacity="0.16"></path>` : nothing}
+          <path d=${outline(row)!} fill="none" stroke=${color(s)} stroke-width="2" stroke-linejoin="round" stroke-linecap="round"></path>
+          ${row.map((span, i) =>
+            span && (everyPoint || i === this.hover)
+              ? svg`<circle cx=${middle(i)} cy=${y(span)} r=${this.hover === i ? 5 : 4} fill=${color(s)} stroke="var(--surface)" stroke-width="2"></circle>`
+              : nothing,
+          )}`,
+      ),
+    ];
   }
 
-  private hbars(spec: ChartSpec, format: Formatter): TemplateResult {
-    const ticks = this.domain(spec);
-    const lo = ticks[0]!;
-    const hi = ticks.at(-1)!;
-    const n = spec.x.length;
-    const k = spec.stacked ? 1 : spec.series.length;
-    const rowHeight = Math.max(24, k * 14 + 10);
-    const height = n * rowHeight + 30;
-    const width = this.width;
-    const left = Math.min(width * 0.4, Math.max(...spec.x.map((label) => label.length)) * 6.5 + 12);
-    const right = width - 36;
-    const x = (value: number) => left + ((value - lo) / (hi - lo || 1)) * (right - left);
-    const marks: TemplateResult[] = [];
-    spec.x.forEach((_, i) => {
-      const groupHeight = rowHeight - 10;
-      const barHeight = Math.max(2, (groupHeight - (k - 1) * 2) / k);
-      let positive = 0;
-      let negative = 0;
-      const lastPositive = spec.series.findLastIndex((series) => (series.values[i] ?? 0) > 0);
-      const lastNegative = spec.series.findLastIndex((series) => (series.values[i] ?? 0) < 0);
-      spec.series.forEach((series, s) => {
-        const value = series.values[i];
-        if (value === null) return;
-        let from = 0;
-        let to = value;
-        let yy = i * rowHeight + 5 + s * (barHeight + 2);
-        let round = true;
-        if (spec.stacked) {
-          yy = i * rowHeight + 5;
-          from = value >= 0 ? positive : negative;
-          to = from + value;
-          if (value >= 0) positive = to;
-          else negative = to;
-          round = s === (value >= 0 ? lastPositive : lastNegative);
-        }
-        marks.push(
-          svg`<path class="mark ${this.hover === i ? "on" : ""}" d=${hbarPath(yy, x(from) + (spec.stacked && from !== 0 ? Math.sign(value) : 0), x(to), barHeight, round)} fill="var(--s${s + 1})"></path>`,
-        );
-      });
-    });
-    return html`<svg viewBox="0 0 ${width} ${height}" role="img" aria-label=${this.summary(spec, format)}>
-      ${ticks.map(
-        (tick) => svg`<line class="grid" x1=${x(tick)} x2=${x(tick)} y1="0" y2=${n * rowHeight}></line>
-          <text class="axis-label" x=${x(tick)} y=${n * rowHeight + 18} text-anchor="middle">${format.axis(tick)}</text>`,
-      )}
-      ${marks}
-      ${spec.x.map(
-        (label, i) =>
-          svg`<text class="axis-label" x=${left - 8} y=${i * rowHeight + rowHeight / 2 + 4} text-anchor="end">${label.length > Math.floor(left / 6.5) ? `${label.slice(0, Math.floor(left / 6.5) - 1)}…` : label}</text>
-            <rect x="0" y=${i * rowHeight} width=${width} height=${rowHeight} fill="transparent" @pointerenter=${() => (this.hover = i)}></rect>`,
-      )}
-    </svg>`;
-  }
-
-  private pie(spec: ChartSpec, format: Formatter): TemplateResult {
+  private round(spec: ChartSpec, format: Formatter): TemplateResult {
     const values = spec.series[0]!.values.map((value) => value ?? 0);
-    if (!values.some((value) => value > 0))
-      return html`<p class="status" role="status">Nothing to draw: every value is zero.</p>`;
     const total = values.reduce((sum, value) => sum + value, 0);
-    const c = PIE_SIZE / 2;
-    const outer = c - 4;
-    const inner = spec.type === "donut" ? outer * 0.6 : 0;
-    let angle = 0;
+    if (total === 0) return html`<p class="status" role="status">Nothing to draw: every value is zero.</p>`;
+    const outer = PIE_SIZE / 2 - 4;
+    const slice = arc<PieArcDatum<number>>()
+      .innerRadius(spec.type === "donut" ? outer * 0.6 : 0)
+      .outerRadius(({ index }) => (this.hover === index ? outer + 3 : outer));
     return html`<svg
-      viewBox="0 0 ${PIE_SIZE} ${PIE_SIZE}"
+      viewBox="${-PIE_SIZE / 2} ${-PIE_SIZE / 2} ${PIE_SIZE} ${PIE_SIZE}"
       style="max-width:${PIE_SIZE}px;margin:auto"
       role="img"
       aria-label=${this.summary(spec, format)}
     >
-      ${values.map((value, i) => {
-        const start = angle;
-        angle += (value / total) * Math.PI * 2;
-        if (value <= 0) return nothing;
-        return svg`<path class="mark ${this.hover === i ? "on" : ""}" d=${arcPath(c, c, this.hover === i ? outer + 3 : outer, inner, start, angle)}
-          fill="var(--s${(i % MAX_SERIES) + 1})" stroke="var(--surface)" stroke-width="2" @pointerenter=${() => (this.hover = i)}></path>`;
-      })}
+      ${pie<number>()
+        .sort(null)(values)
+        .map((datum, i) =>
+          datum.value === 0
+            ? nothing
+            : svg`<path class="mark ${this.hover === i ? "on" : ""}" d=${slice({ ...datum, index: i })!}
+          fill=${color(i)} stroke="var(--surface)" stroke-width="2" @pointerenter=${() => (this.hover = i)}></path>`,
+        )}
       ${
         spec.type === "donut"
-          ? svg`<text x=${c} y=${c + 5} text-anchor="middle" style="font-size:15px;font-weight:600;fill:var(--ink)">${total < 100000 ? format.full(total) : format.axis(total)}</text>`
+          ? svg`<text y="5" text-anchor="middle" style="font-size:15px;font-weight:600;fill:var(--ink)">${format.axis(total)}</text>`
           : nothing
       }
     </svg>`;
@@ -565,13 +489,12 @@ export class ChartBlock extends LitElement {
   private tooltip(spec: ChartSpec, format: Formatter): TemplateResult | typeof nothing {
     const i = this.hover;
     if (i < 0 || i >= spec.x.length) return nothing;
-    const pie = spec.type === "pie" || spec.type === "donut";
-    if (pie) {
+    if (isRound(spec.type)) {
       const values = spec.series[0]!.values.map((value) => value ?? 0);
       const total = values.reduce((sum, value) => sum + value, 0) || 1;
       return html`<div class="tip" style="left:50%;transform:translateX(-50%)">
         <div class="tip-row">
-          <i class="swatch" style="background:var(--s${(i % MAX_SERIES) + 1})"></i>
+          <i class="swatch" style="background:${color(i)}"></i>
           <span class="tip-head">${spec.x[i]}</span>
           <span class="tip-value"
             >${format.full(values[i]!)} ·
@@ -580,7 +503,7 @@ export class ChartBlock extends LitElement {
         </div>
       </div>`;
     }
-    const horizontal = spec.type === "bar" && spec.horizontal;
+    const { horizontal } = spec;
     const position = horizontal ? 50 : ((i + 0.5) / spec.x.length) * 100;
     let offset = position > 50 ? "translateX(calc(-100% - 16px))" : "translateX(16px)";
     if (horizontal) offset = "translateX(-50%)";
@@ -590,14 +513,16 @@ export class ChartBlock extends LitElement {
       ${spec.series.map(
         (series, s) =>
           html`<div class="tip-row" style="display:flex">
-            <i class="swatch" style="background:var(--s${s + 1})"></i>${series.name}
+            <i class="swatch" style="background:${color(s)}"></i>${series.name}
             <span class="tip-value">${series.values[i] === null ? "—" : format.full(series.values[i]!)}</span>
           </div>`,
       )}
       ${
         spec.stacked && spec.series.length > 1
           ? html`<div class="tip-row" style="display:flex">
-              Total<span class="tip-value">${format.full(this.stackedTotals(spec)[i]!)}</span>
+              Total<span class="tip-value"
+                >${format.full(spec.series.reduce((sum, series) => sum + (series.values[i] ?? 0), 0))}</span
+              >
             </div>`
           : nothing
       }
@@ -636,7 +561,7 @@ export class ChartBlock extends LitElement {
             .join(", ")}`,
       )
       .join("; ");
-    return `${spec.title ?? "Chart"}. ${series}`.slice(0, 2000);
+    return `${spec.title ?? "Chart"}. ${series}`;
   }
 }
 
