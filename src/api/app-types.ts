@@ -532,6 +532,7 @@ export interface App {
     sessionId: string,
     principalId: string,
     signOff: (summary: string) => Promise<boolean>,
+    impersonatedBy?: string,
   ): Promise<"deleted" | "not_found" | "in_flight" | "held">;
   discardSession(sessionId: string, principalId: string): Promise<boolean>;
   deleteEphemeralSession(

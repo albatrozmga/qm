@@ -1645,7 +1645,7 @@ export function createSessionMethods(
       return purged;
     },
 
-    async deleteSession(tenant, sessionId, principalId, signOff) {
+    async deleteSession(tenant, sessionId, principalId, signOff, impersonatedBy) {
       const session = await sessionForViewer(sessionId, principalId);
       if (!session || parseScopeId(session.scopeId).kind !== "personal") return "not_found";
       if (!(await mayWriteSession(principalId, session))) return "not_found";
@@ -1666,6 +1666,7 @@ export function createSessionMethods(
         resource: sessionId,
         scopeLabel: session.scopeId,
         detail: `dependents=${liveDependents.length}`,
+        ...(impersonatedBy ? { impersonatedBy } : {}),
       });
       return "deleted";
     },
