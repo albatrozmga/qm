@@ -1,3 +1,4 @@
+import { SandboxEndedError } from "@renderinc/sdk";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -11,11 +12,12 @@ import {
   type StoredRenderScratch,
 } from "../src/sandbox/render-sandbox.ts";
 import { createLocalBlobTransferStore } from "../src/persistence/blob-transfer.ts";
-import { scopeId } from "../src/types.ts";
-import { computerVerdict, supportsAgentComputerExport, supportsProcessSessions } from "../src/sandbox/sandbox.ts";
+import { scopeId, type ScopeId } from "../src/types.ts";
+import { supportsAgentComputerExport, supportsProcessSessions } from "../src/sandbox/sandbox.ts";
 import { pollProcess } from "../src/sandbox/process-poll.ts";
 import { createSdkRenderClient } from "../src/sandbox/render-client.ts";
 import { createRenderBase, type RenderBase, type StoredRenderBase } from "../src/sandbox/render-base.ts";
+import { renderSandboxPlan } from "../src/sandbox/render-limits.ts";
 import { createSandboxResources } from "../src/sandbox/sandbox-resources.ts";
 import { createSandboxRouter } from "../src/sandbox/sandbox-routing.ts";
 import { createFakeRender, serveFakeRenderApi } from "./support/fake-render.ts";
@@ -42,9 +44,8 @@ function setup(
   const namespaceStore = testMap<StoredRenderNamespace>();
   const advisoryLock = options.advisoryLock ?? testAdvisoryLock();
   const errors: Array<{ code: string; message: string }> = [];
-  let golden: { ref: string; snapshotId: string; tools?: string[] } = {
-    ref: BASE_REF,
-    snapshotId: fake.seedGolden(BASE_REF),
+  let golden: { ref: string; snapshotId: string; imageId: string; tools?: string[] } = {
+    ...fake.seedGolden(BASE_REF),
     tools: ["git", "curl", "gh", "aws (CLI v2)"],
   };
   const base: RenderBase = {
@@ -52,11 +53,17 @@ function setup(
     prepare: async () => {},
   };
   const useGolden = (ref: string) => {
-    golden = { ref, snapshotId: fake.seedGolden(ref) };
+    golden = fake.seedGolden(ref);
     return golden.snapshotId;
   };
-  const make = (checkpointIntervalMs = -1, goldens = base, egressProxyUrl?: string) =>
+  const make = (
+    checkpointIntervalMs = -1,
+    goldens = base,
+    egressProxyUrl?: string,
+    extra: Partial<Parameters<typeof createRenderSandbox>[0]> = {},
+  ) =>
     createRenderSandbox({
+      ...extra,
       client,
       base: goldens,
       ...(egressProxyUrl ? { egressProxyUrl } : {}),
@@ -69,7 +76,7 @@ function setup(
       checkpointIntervalMs,
       onError: (error) => errors.push({ code: error.code, message: error.message }),
     });
-  const scope = scopeId("personal", "tester");
+  const scope = "personal:tester" as ScopeId;
   t.after(() => {
     fake.cleanup();
     rmSync(dir, { recursive: true, force: true });
@@ -120,16 +127,9 @@ test("Render keeps turn and background process secrets out of run token requests
   assert.equal(output, `${processSecret}:${turnSecret}`);
   const runs = http!.tokenRequests.filter((request) => request.operation === "stream");
   assert.ok(runs.length > 3);
-  for (const request of http!.tokenRequests) {
+  for (const sent of [...http!.tokenRequests.map((request) => request.body), ...http!.proxyCommands]) {
     for (const value of [turnSecret, processSecret, payload.slice(0, 64), "export "])
-      assert.equal(request.body.includes(value), false, `${request.operation} token request carried ${value}`);
-  }
-  for (const request of runs) {
-    const { command } = JSON.parse(request.body) as { command: string };
-    assert.match(
-      command,
-      /^(sh -c 's=\$\(date \+%s\); \$\(command -v setsid\) timeout -k \d+ (\d+) sh '\\''\/dev\/\.qm-run\/[0-9a-f-]{36}\.sh'\\'' & p=\$!; wait \$p; rc=\$\?; if \[ \$rc -eq 124 \] \|\| \[ \$rc -eq 137 \]; then \[ \$\(\(\$\(date \+%s\) - s\)\) -lt \2 \] \|\| kill -s KILL -- -\$p 2>\/dev\/null; fi; exit \$rc'|test -f '[^']+')$/,
-    );
+      assert.equal(sent.includes(value), false, `${sent.slice(0, 80)} carried ${value}`);
   }
 });
 
@@ -163,15 +163,12 @@ test("Render resumes from its native checkpoint through transient API errors and
     `429 GET /v1/sandbox-groups/sbg-test/snapshots/${checkpoint}`,
   ]);
   assert.equal(fake.createdFrom.at(-1), checkpoint);
-  const runs = () => http!.tokenRequests.filter((request) => request.operation === "stream");
-  const before = runs().length;
+  const before = http!.proxyCommands.length;
   failures.push({ method: "POST", path: /\/runs\/stream\/token$/, status: 503 });
   await assert.rejects(sandbox.run(resumed, "touch /root/workspace/never-created"), /transient/);
   assert.equal(injected.filter((entry) => entry.startsWith("503 POST")).length, 1);
   assert.deepEqual(
-    runs()
-      .slice(before)
-      .map((request) => (JSON.parse(request.body) as { command: string }).command.split(" ").slice(0, 2).join(" ")),
+    http!.proxyCommands.slice(before).map((command) => command.split(" ").slice(0, 2).join(" ")),
     ["rm -f"],
   );
   assert.equal(
@@ -354,7 +351,7 @@ test("Render checkpoint failure keeps the sandbox running and its last native ch
   assert.equal(fake.snapshots.has(before.checkpoint!.id), false);
 });
 
-test("Render replaces a suspended sandbox from its checkpoint", async (t) => {
+test("Render resumes a suspended computer in place", async (t) => {
   const { make, fake, store, scope } = setup(t);
   const sandbox = make();
   const handle = await sandbox.provision(scope);
@@ -362,11 +359,11 @@ test("Render replaces a suspended sandbox from its checkpoint", async (t) => {
   await sandbox.teardown(handle);
   const stored = (await store.get(scope))!;
   fake.sandboxes.get(stored.sandboxId)!.status = "suspended";
-  const restored = await make().provision(scope);
-  assert.equal(restored.coldStart, false);
-  assert.equal(fake.sandboxes.get(stored.sandboxId)?.status, "terminated");
-  assert.equal(fake.createdFrom[1], stored.checkpoint!.id);
-  assert.equal(await sandbox.readFile(restored, "kept"), "before suspension");
+  const resumed = await make().provision(scope);
+  assert.equal(resumed.coldStart, false);
+  assert.equal((await store.get(scope))!.sandboxId, stored.sandboxId);
+  assert.equal(fake.createdFrom.length, 1);
+  assert.equal(await sandbox.readFile(resumed, "kept"), "before suspension");
 });
 
 test("Render refuses an empty replacement for an existing sandbox without a snapshot", async (t) => {
@@ -375,7 +372,6 @@ test("Render refuses an empty replacement for an existing sandbox without a snap
   const stored = (await store.get(scope))!;
   await store.put(scope, {
     sandboxId: stored.sandboxId,
-    expiresAtMs: stored.expiresAtMs,
     lastActivityMs: 0,
     baseImage: stored.baseImage,
   });
@@ -398,6 +394,19 @@ function blockCommands(fake: ReturnType<typeof createFakeRender>, count = 1) {
     return run(id, script, timeoutSec);
   };
   return Object.assign(gate, { reached: reached.promise });
+}
+
+function blockSnapshots(t: TestContext, fake: ReturnType<typeof createFakeRender>) {
+  const captured = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const create = fake.client.createSnapshot;
+  t.mock.method(fake.client, "createSnapshot", async (...args: Parameters<typeof create>) => {
+    const snapshot = await create(...args);
+    captured.resolve();
+    await release.promise;
+    return snapshot;
+  });
+  return { captured: captured.promise, release: release.resolve };
 }
 
 test(
@@ -531,13 +540,26 @@ test("Render destroys both the sandbox and its checkpoint", async (t) => {
   assert.equal(fake.sandboxes.get("sbx-1")?.status, "terminated");
 });
 
-test("Render does not replay a command when an exec call fails", async (t) => {
+test("Render does not replay a command when an exec call fails and skips status reads on SandboxEndedError", async (t) => {
   const { make, fake, store, scope } = setup(t);
   const sandbox = make();
   const handle = await sandbox.provision(scope);
   await fake.client.terminate((await store.get(scope))!.sandboxId);
   await assert.rejects(sandbox.run(handle, "side-effect"), /has stopped; the next turn restores it/);
   assert.equal(fake.createdFrom.length, 1);
+  const get = t.mock.method(fake.client, "get");
+  const ended = () => Promise.reject(new SandboxEndedError("ended", 409, "terminated"));
+  for (const [m, op] of [
+    ["runScript", () => sandbox.run(handle, "true")],
+    ["writeFileBytes", () => sandbox.writeFile(handle, "a", "x")],
+    ["readFileBytes", () => sandbox.readFile(handle, "a")],
+  ] as const) {
+    t.mock.method(fake.client, m, ended);
+    await store.merge(scope, { stopped: undefined });
+    await assert.rejects(op, /has stopped; the next turn restores it/);
+    assert.equal((await store.get(scope))?.stopped, true);
+  }
+  assert.equal(get.mock.callCount(), 0);
 });
 
 test("Render clears expired temporary credentials after a native restore", async (t) => {
@@ -561,7 +583,6 @@ test("Render disposes a new native checkpoint when its staging record write fail
   const info = await fake.client.create({ lifetimeSec: 86400 });
   await store.put(scope, {
     sandboxId: info.id,
-    expiresAtMs: info.expiresAtMs,
     lastActivityMs: Date.now(),
     baseImage: BASE_REF,
   });
@@ -697,7 +718,7 @@ test(
     assert.equal((await store.get(scope))!.homeDirty, true);
     t.mock.timers.tick(4 * 60_000);
     assert.deepEqual(await make().reapDeepIdle!(1), { reaped: 1 });
-    assert.equal(fake.sandboxes.get(sandboxId)?.status, "terminated");
+    assert.equal(fake.sandboxes.get(sandboxId)?.status, "suspended");
   },
 );
 
@@ -727,17 +748,14 @@ test("Render refuses a write that starts during its idle-stop checkpoint", async
   const handle = await sandbox.provision(scope);
   const { sandboxId } = (await store.get(scope))!;
   await store.merge(scope, { lastActivityMs: Date.now() - 7200_000 });
-  const create = fake.client.createSnapshot;
-  let late: Promise<unknown> | undefined;
-  t.mock.method(fake.client, "createSnapshot", async (...args: Parameters<typeof create>) => {
-    const snapshot = await create(...args);
-    late ??= sandbox.writeFile(handle, "late", "refused").catch((error: unknown) => error);
-    await late;
-    return snapshot;
-  });
+  const snapshots = blockSnapshots(t, fake);
+  const late = snapshots.captured.then(() =>
+    sandbox.writeFile(handle, "late", "refused").catch((error: unknown) => error),
+  );
+  void late.then(() => snapshots.release());
   assert.deepEqual(await make().reapDeepIdle!(0), { reaped: 1 });
   assert.match(String(await late), /is being restarted or stopped; try again in a moment/);
-  assert.equal(fake.sandboxes.get(sandboxId)?.status, "terminated");
+  assert.equal(fake.sandboxes.get(sandboxId)?.status, "suspended");
 });
 
 test("Render reports a write that finishes during a restart instead of losing it", async (t) => {
@@ -745,22 +763,14 @@ test("Render reports a write that finishes during a restart instead of losing it
   const sandbox = make();
   const handle = await sandbox.provision(scope);
   const reached = Promise.withResolvers<void>();
-  const gate = Promise.withResolvers<void>();
-  const landed = Promise.withResolvers<void>();
+  const snapshots = blockSnapshots(t, fake);
   const write = fake.client.writeFileBytes;
   t.mock.method(fake.client, "writeFileBytes", async (id: string, path: string, data: Uint8Array) => {
     if (!path.endsWith("/late")) return write(id, path, data);
     reached.resolve();
-    await gate.promise;
+    await snapshots.captured;
     await write(id, path, data);
-    landed.resolve();
-  });
-  const create = fake.client.createSnapshot;
-  t.mock.method(fake.client, "createSnapshot", async (...args: Parameters<typeof create>) => {
-    const snapshot = await create(...args);
-    gate.resolve();
-    await landed.promise;
-    return snapshot;
+    snapshots.release();
   });
   const writing = sandbox.writeFile(handle, "late", "after the snapshot").catch((error: unknown) => error);
   await reached.promise;
@@ -806,7 +816,7 @@ test("Render finishes an idle stop that a crashed core left half done", async (t
   const { sandboxId } = (await store.get(scope))!;
   await store.merge(scope, { stopped: true, stopping: true, lastActivityMs: Date.now() - 7200_000 });
   assert.deepEqual(await make().reapDeepIdle!(0), { reaped: 1 });
-  assert.equal(fake.sandboxes.get(sandboxId)?.status, "terminated");
+  assert.equal(fake.sandboxes.get(sandboxId)?.status, "suspended");
   assert.equal((await store.get(scope))!.stopping, undefined);
 });
 
@@ -897,20 +907,12 @@ test("Render preserves a write that arrives during native snapshot capture", asy
   t.mock.method(Date, "now", () => now);
   const sandbox = make(5 * 60_000);
   const handle = await sandbox.provision(scope);
-  const captured = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  const create = fake.client.createSnapshot;
-  t.mock.method(fake.client, "createSnapshot", async (...args: Parameters<typeof create>) => {
-    const snapshot = await create(...args);
-    captured.resolve();
-    await release.promise;
-    return snapshot;
-  });
+  const snapshots = blockSnapshots(t, fake);
   const checkpoint = sandbox.persistHomeSnapshot!(scope);
-  await captured.promise;
+  await snapshots.captured;
   const write = sandbox.writeFile(handle, "after-capture", "retained");
   await new Promise<void>((resolve) => setImmediate(resolve));
-  release.resolve();
+  snapshots.release();
   await Promise.all([checkpoint, write]);
   now += 6 * 60_000;
   const next = make(5 * 60_000);
@@ -962,7 +964,7 @@ test("Render saves a home in use without stopping its sandbox and stops it once 
   await store.merge(scope, { lastActivityMs: Date.now() - 7200_000 });
   const get = t.mock.method(fake.client, "get");
   assert.deepEqual(await sandbox.reapDeepIdle!(0), { reaped: 1 });
-  assert.equal(fake.sandboxes.get(before.sandboxId)?.status, "terminated");
+  assert.equal(fake.sandboxes.get(before.sandboxId)?.status, "suspended");
   assert.equal((await store.get(scope))!.stopped, true);
   assert.deepEqual(await sandbox.reapDeepIdle!(0), { reaped: 0 });
   assert.equal(get.mock.callCount(), 1);
@@ -1020,10 +1022,10 @@ test("Render stops an idle computer at its idle limit even when deep idle allows
   assert.equal(fake.sandboxes.get(stored.sandboxId)?.status, "running");
   await store.merge(scope, { lastActivityMs: Date.now() - 70 * 60_000 });
   assert.deepEqual(await make().reapDeepIdle!(threeDays), { reaped: 1 });
-  assert.equal(fake.sandboxes.get(stored.sandboxId)?.status, "terminated");
+  assert.equal(fake.sandboxes.get(stored.sandboxId)?.status, "suspended");
 });
 
-test("Render creates computers with a 30-day lifetime and disposable sandboxes with a 24-hour lifetime", async (t) => {
+test("Render creates computers with no lifetime limit and disposable sandboxes with a 24-hour lifetime", async (t) => {
   const { make, fake, scope } = setup(t);
   const create = t.mock.method(fake.client, "create");
   const sandbox = make();
@@ -1031,7 +1033,7 @@ test("Render creates computers with a 30-day lifetime and disposable sandboxes w
   const disposable = await sandbox.provision(scope, { scratch: { key: "job" } });
   assert.deepEqual(
     create.mock.calls.map((call) => call.arguments[0]?.lifetimeSec),
-    [2592000, 86400],
+    [undefined, 86400],
   );
   await sandbox.teardown(disposable);
   await sandbox.teardown(computer);
@@ -1105,7 +1107,7 @@ test("Render names sandboxes alike on one database and leaves another database's
   await make().provision(scope);
   const other = createRenderSandbox({
     client,
-    base: { ready: async () => ({ ref: BASE_REF, snapshotId: fake.seedGolden(BASE_REF) }), prepare: async () => {} },
+    base: { ready: async () => fake.seedGolden(BASE_REF), prepare: async () => {} },
     store: testMap<StoredRenderSandbox>(),
     scratchStore: testMap<StoredRenderScratch>(),
     cleanupStore: testMap<StoredRenderCleanup>(),
@@ -1137,7 +1139,7 @@ test("Render stops an idle computer when it cannot list its sandboxes", async (t
   const { sandboxId } = (await store.get(scope))!;
   await store.merge(scope, { lastActivityMs: Date.now() - 7200_000 });
   assert.deepEqual(await sandbox.reapDeepIdle!(0), { reaped: 1 });
-  assert.equal(fake.sandboxes.get(sandboxId)?.status, "terminated");
+  assert.equal(fake.sandboxes.get(sandboxId)?.status, "suspended");
   assert.deepEqual(
     errors.map((error) => error.code),
     ["orphan_list_failed"],
@@ -1163,19 +1165,6 @@ test("Render checkpoints at teardown once per interval and skips an unused compu
   assert.ok((await store.get(scope))!.lastSnapshotMs! > stale);
 });
 
-test("Render replaces an idle computer near the end of its lifetime at turn start", async (t) => {
-  const { make, fake, store, scope } = setup(t);
-  const sandbox = make();
-  const handle = await sandbox.provision(scope);
-  await sandbox.writeFile(handle, "kept", "work");
-  const first = (await store.get(scope))!.sandboxId;
-  fake.sandboxes.get(first)!.expiresAtMs = Date.now() + 60_000;
-  const next = await sandbox.provision(scope);
-  assert.notEqual((await store.get(scope))!.sandboxId, first);
-  assert.equal(fake.sandboxes.get(first)?.status, "terminated");
-  assert.equal(await sandbox.readFile(next, "kept"), "work");
-});
-
 test("Render tells a turn that its sandbox ended and restores it on the next turn", async (t) => {
   const { make, fake, store, scope, errors } = setup(t);
   const sandbox = make();
@@ -1187,26 +1176,10 @@ test("Render tells a turn that its sandbox ended and restores it on the next tur
   await fake.client.terminate((await store.get(scope))!.sandboxId);
   await assert.rejects(sandbox.run(handle, "true"), /has stopped; the next turn restores it from its last checkpoint/);
   assert.equal((await store.get(scope))!.stopped, true);
-  await store.merge(scope, { expiresAtMs: Date.now() - 1 });
   await sandbox.reapDeepIdle!(3600_000);
   const restored = await sandbox.provision(scope);
   assert.notEqual((await store.get(scope))!.sandboxId, first);
   assert.equal(await sandbox.readFile(restored, "kept"), "work");
-  assert.deepEqual(
-    errors.filter((error) => error.code === "computer_ended"),
-    [],
-  );
-});
-
-test("Render marks a computer that reached its lifetime stopped without reporting it as ended", async (t) => {
-  const { make, fake, store, scope, errors } = setup(t);
-  const sandbox = make();
-  await sandbox.provision(scope);
-  const stored = (await store.get(scope))!;
-  await fake.client.terminate(stored.sandboxId);
-  await store.merge(scope, { expiresAtMs: Date.now() - 1000 });
-  await sandbox.reapDeepIdle!(3600_000);
-  assert.equal((await store.get(scope))!.stopped, true);
   assert.deepEqual(
     errors.filter((error) => error.code === "computer_ended"),
     [],
@@ -1312,30 +1285,22 @@ test("Render keeps process reads available during a background checkpoint", asyn
   const handle = await sandbox.provision(scope);
   const stored = (await store.get(scope))!;
   await startBackgroundProcess(fake, stored.sandboxId);
-  const captured = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  const create = fake.client.createSnapshot;
-  t.mock.method(fake.client, "createSnapshot", async (...args: Parameters<typeof create>) => {
-    const snapshot = await create(...args);
-    captured.resolve();
-    await release.promise;
-    return snapshot;
-  });
+  const snapshots = blockSnapshots(t, fake);
   const checkpoint = sandbox.persistHomeSnapshot!(scope);
-  await captured.promise;
+  await snapshots.captured;
   const reading = sandbox.listProcesses!(handle);
   try {
     const result = await Promise.race([reading, new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000))]);
     assert.ok(result, "process reads waited for the checkpoint");
     assert.ok(result.some((process) => process.status.state === "running"));
   } finally {
-    release.resolve();
+    snapshots.release();
     await Promise.all([checkpoint, reading]);
   }
   assert.equal((await store.get(scope))!.homeDirty, true);
 });
 
-for (const state of ["expired", "missing", "failed"] as const) {
+for (const state of ["missing", "failed"] as const) {
   test(`Render refuses an empty replacement when its native snapshot is ${state}`, async (t) => {
     const { make, fake, store, scope } = setup(t);
     const sandbox = make();
@@ -1344,8 +1309,7 @@ for (const state of ["expired", "missing", "failed"] as const) {
     await sandbox.teardown(handle);
     const stored = (await store.get(scope))!;
     const snapshot = fake.snapshots.get(stored.checkpoint!.id)!;
-    if (state === "expired") snapshot.expiresAtMs = Date.now() - 1;
-    else if (state === "missing") await fake.client.deleteSnapshot(stored.checkpoint!);
+    if (state === "missing") await fake.client.deleteSnapshot(stored.checkpoint!);
     else snapshot.status = "failed";
     await fake.client.terminate(stored.sandboxId);
     await assert.rejects(make().provision(scope), /no available native snapshot/);
@@ -1415,7 +1379,7 @@ test("Render restarts a computer from its checkpoint so the same turn keeps work
   assert.equal(fake.snapshotSource(restarted.checkpoint!.id)?.kind, "filesystem");
   assert.equal(restarted.stopped, undefined);
   assert.equal((await sandbox.run(handle, "cat restart-marker.txt")).stdout, "still here");
-  assert.equal(computerVerdict(await sandbox.computerStatus!(scope)), "ok");
+  assert.equal((await sandbox.computerStatus!(scope)).guestResponsive, true);
 });
 
 test("Render restores a stopped computer and then boots it fresh on restart", async (t) => {
@@ -1447,7 +1411,6 @@ test("Render reports a stopped computer that has a checkpoint as paused without 
   const status = await sandbox.computerStatus!(scope);
   assert.equal(status.lifecycleState, "paused");
   assert.equal(status.provisioned, true);
-  assert.equal(computerVerdict(status), "ok");
   assert.equal(runScript.mock.callCount(), 0);
   const restored = await sandbox.provision(scope);
   assert.equal(await sandbox.readFile(restored, "kept"), "work");
@@ -1460,10 +1423,10 @@ test("Render reports a computer without a usable checkpoint as down, not paused"
   await sandbox.provision(scope);
   const stored = (await store.get(scope))!;
   await fake.client.terminate(stored.sandboxId);
-  await store.merge(scope, { checkpoint: { ...stored.checkpoint!, expiresAtMs: Date.now() - 1 } });
+  await store.merge(scope, { checkpoint: undefined });
   const status = await sandbox.computerStatus!(scope);
   assert.equal(status.lifecycleState, undefined);
-  assert.equal(computerVerdict(status), "down");
+  assert.ok(!status.guestResponsive && !status.provisioned);
 });
 
 test(
@@ -1491,4 +1454,58 @@ test("Render does not report a command that exits 124 or 137 on its own as a tim
     assert.equal(result.code, code);
     assert.equal(result.timedOut, false);
   }
+});
+
+test("a computer with a chosen image starts from that image's base", async (t) => {
+  const { fake, store, scope, make } = setup(t);
+  const chosenRef = BASE_REF.replace("sandbox-base", "toolchain");
+  const chosenBase: RenderBase = {
+    ready: async () => fake.seedGolden(chosenRef),
+    prepare: async () => {},
+  };
+  const chosen = (image: string) =>
+    make(-1, undefined, undefined, { imageFor: async () => image, chosenBases: new Map([[chosenRef, chosenBase]]) });
+  await assert.rejects(chosen("elsewhere").provision(scope), /Render sandbox image elsewhere has no prepared base/);
+  await chosen(chosenRef).provision(scope);
+  assert.equal((await store.get(scope))?.baseImage, chosenRef);
+});
+
+test("Render sizes computers by plan on create and resizes across plans on restart", async (t) => {
+  const { fake, store, scope, make } = setup(t);
+  const sandbox = make(0);
+  assert.equal(sandbox.profile.sizesMemory, true);
+  assert.equal(renderSandboxPlan(), "2c-4g");
+  assert.equal(renderSandboxPlan(1), "1c-2g");
+  assert.equal(renderSandboxPlan(6), "4c-8g");
+  assert.equal(renderSandboxPlan(16), "8c-16g");
+  assert.throws(() => renderSandboxPlan(0), /positive/);
+  assert.throws(() => renderSandboxPlan(32), /offer up to 16 GiB/);
+
+  const bigScope = scopeId("personal", "big");
+  await assert.rejects(sandbox.provision(bigScope, { memoryGb: 32 }), /offer up to 16 GiB/);
+  const big = await sandbox.provision(bigScope, { memoryGb: 8 });
+  const bigId = (await store.get(bigScope))!.sandboxId;
+  assert.equal(fake.planOf(bigId), "4c-8g");
+  assert.match(fake.createdFrom[0]!, /^sbb-/);
+  await fake.client.terminate(bigId);
+  await sandbox.provision(bigScope);
+  assert.equal(fake.planOf((await store.get(bigScope))!.sandboxId), "4c-8g");
+  await sandbox.teardown(big);
+
+  const handle = await sandbox.provision(scope);
+  await sandbox.writeFile(handle, "memo.txt", "kept");
+  await sandbox.restartComputer!(scope, 8);
+  assert.equal(fake.planOf((await store.get(scope))!.sandboxId), "4c-8g");
+  assert.equal(await sandbox.readFile(handle, "memo.txt"), "kept");
+  await fake.client.suspend((await store.get(scope))!.sandboxId);
+  await sandbox.restartComputer!(scope, 16);
+  const largeId = (await store.get(scope))!.sandboxId;
+  assert.equal(fake.planOf(largeId), "8c-16g");
+  assert.equal(await sandbox.readFile(handle, "memo.txt"), "kept");
+  await sandbox.restartComputer!(scope);
+  assert.equal(fake.planOf((await store.get(scope))!.sandboxId), "8c-16g");
+  const currentId = (await store.get(scope))!.sandboxId;
+  await assert.rejects(sandbox.restartComputer!(scope, 999), /offer up to 16 GiB/);
+  assert.equal((await store.get(scope))!.sandboxId, currentId);
+  assert.equal(fake.sandboxes.get(currentId)?.status, "running");
 });

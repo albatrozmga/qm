@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { App } from "../src/api/app-types.ts";
 import { createGenericChatClient } from "../src/surfaces/generic-chat/client.ts";
-import { createGenericChatInbound } from "../src/surfaces/generic-chat/inbound.ts";
+import { createGenericChatInbound, signedGenericChatHandler } from "../src/surfaces/generic-chat/inbound.ts";
 import { genericChatSender } from "../src/surfaces/generic-chat/outbound.ts";
 import { signGenericChat } from "../src/surfaces/generic-chat/protocol.ts";
 import { createGenericChatTransport } from "../src/surfaces/generic-chat/transport.ts";
@@ -13,7 +13,7 @@ import { withTenant } from "../src/tenants/context.ts";
 import { TEST_TENANT } from "./support/test-tenant.ts";
 
 const SECRET = "generic-chat-test-secret-0123456789abcdef";
-const tenantFor = async () => TEST_TENANT;
+const accountTenant = async () => TEST_TENANT;
 
 function chatHost(respond: (path: string, body: Record<string, unknown>) => Response) {
   const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
@@ -37,14 +37,13 @@ test("files attached to a chat message reach the turn as staged attachments, and
   const turns: TurnRequest[] = [];
   const inbound = createGenericChatInbound({
     registerGroup: async () => {},
-    secret: SECRET,
+    accountTenant,
     client,
     onAction: async () => {},
     stageBlob: async (bytes) => ({ blobId: `blob-${Buffer.from(bytes).toString()}` }),
     storageFetch: async (url) =>
       String(url).endsWith("/31") ? new Response("deck bytes") : new Response("gone", { status: 403 }),
     app: {
-      tenantFor,
       ingestSurfaceEvents: async () => ({ upserted: 1 }),
       onContextRequestCreated: () => () => {},
       turn: async (request: TurnRequest) => (turns.push(request), { runId: "r1" }),
@@ -75,12 +74,16 @@ test("files attached to a chat message reach the turn as staged attachments, and
   });
   const ts = String(Math.floor(Date.now() / 1000));
   for (const raw of [JSON.stringify(event()), JSON.stringify(event(2))])
-    assert.equal((await inbound.handle(ts, signGenericChat(SECRET, ts, raw), raw)).status, 200);
+    assert.equal(
+      (await signedGenericChatHandler(SECRET, inbound.dispatch)(ts, signGenericChat(SECRET, ts, raw), raw)).status,
+      200,
+    );
   assert.deepEqual(calls.slice(2), [
     { path: "/agent_app/files/url", body: { file_id: "31" } },
     { path: "/agent_app/files/url", body: { file_id: "32" } },
   ]);
-  const { origin: _origin, async: _async, ...sharedRequest } = turns[0]!;
+  const { origin: _origin, typedOn, async: _async, ...sharedRequest } = turns[0]!;
+  assert.deepEqual(typedOn, { desktopApp: false }, "a person's own chat message is typed off a desktop app");
   assert.deepEqual(turns[1], sharedRequest);
   assert.deepEqual(turns[0]?.attachments, [
     {
@@ -103,9 +106,9 @@ function sending(respond: Parameters<typeof chatHost>[0]) {
   const host = chatHost(respond);
   const stored: Array<{ url: string; fields: Record<string, string> }> = [];
   const send = genericChatSender({
+    accountTenant,
     client: host.client,
     app: {
-      tenantFor,
       getApproval: async () => null,
       readSurfaceMessages: async () => [],
       ingestSurfaceEvents: async () => ({ upserted: 1 }),
@@ -202,7 +205,7 @@ test("a delivery whose files cannot be uploaded still posts its text, says the f
   });
   assert.match(
     String(logged.mock.calls[0]?.arguments[0]),
-    /^\[generic-chat\] attachment upload failed account=7001 chat=88 files="huge.bin":application\/zip reason=generic-chat 413/,
+    /^\[partner-chat\] attachment upload failed account=7001 chat=88 files="huge.bin":application\/zip reason=generic-chat 413/,
   );
 });
 
@@ -221,7 +224,11 @@ test("a live turn names unread files, shows typing, posts its status, then the r
       blobs: { readBlob: async () => Buffer.from("chart bytes"), readFileArtifact: async () => Buffer.alloc(0) },
       storageFetch: async () => new Response(null, { status: 204 }),
     },
-    { where: { account: "7001", kind: "dm", chat: "88" }, authorId: "5", trigger: "1793649600.00000000000000001001" },
+    {
+      where: { surface: "partner-chat", account: "7001", kind: "dm", chat: "88" },
+      authorId: "5",
+      trigger: "1793649600.00000000000000001001",
+    },
   );
   const acked: string[] = [];
   const editRefs: string[][] = [];

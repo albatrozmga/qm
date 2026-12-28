@@ -1,18 +1,20 @@
 import { settingsSection } from "../settings-layout.ts";
 import { brandName } from "../ui.ts";
-import { badge } from "./shared.ts";
+import { badge, skeletonCards } from "./shared.ts";
 import { formField, reviewChange, switchField } from "./setting-controls.ts";
 import type { AdminPage } from "./sections.ts";
 import { page, draw } from "./settings.ts";
 import { SettingState } from "./setting-state.ts";
 import { html } from "lit";
+import { loadScopeLabels, scopePerson } from "../scope-labels.ts";
 import { classMap } from "lit/directives/class-map.js";
 import { repeat } from "lit/directives/repeat.js";
 type Data = Record<string, any>;
 export class CredentialState extends SettingState {
   rows: Data[] = [];
-  listMessage = "Loading credentials…";
+  listMessage = "";
   listRetry = false;
+  loading = true;
   directory: Data[] = [];
   channels: Data[] = [];
   scopes: Data[] = [];
@@ -81,7 +83,7 @@ export class CredentialState extends SettingState {
         org,
         people: org
           ? ""
-          : (c.grantees || []).map((g: string) => (g.startsWith("personal:") ? g.slice(9) : g)).join(", "),
+          : (c.grantees || []).map((g: string) => (g.startsWith("personal:") ? scopePerson(g) : g)).join(", "),
       };
     }
     this.baseline = JSON.stringify(this.collect());
@@ -182,10 +184,9 @@ export class CredentialState extends SettingState {
       );
     return "";
   }
-  capability() {
+  capability(b = this.collect()) {
     const d = this.draft;
     const env = d.delivery === "env";
-    const b = this.collect();
     const disabled = env ? "Disabled: never injected" : "Disabled: broker requests refused";
     const envHost = d.envkey.trim() ? "Sandbox env $" + d.envkey.trim() : "Env var not set";
     const brokerHost = d.host.trim() ? d.host.trim() + " and its subdomains" : "Not set";
@@ -211,14 +212,13 @@ export class CredentialState extends SettingState {
 }
 export const credentialState = new CredentialState();
 let keychain: Data | null = null;
-let usageRows: Data[] = [];
+const channelLabel = (name: string | undefined, id: string) =>
+  name ? "#" + name.replace(/^#/, "") + " (" + id + ")" : id;
 function label(grantee: string) {
   if (grantee.startsWith("org:")) return "Everyone in this organization";
-  if (grantee.startsWith("channel:")) {
-    const name = credentialState.channels.find((c) => "channel:" + c.channelId === grantee)?.name;
-    return name ? "#" + name.replace(/^#/, "") + " (" + grantee + ")" : grantee;
-  }
-  const id = grantee.startsWith("personal:") ? grantee.slice("personal:".length) : grantee;
+  if (grantee.startsWith("channel:"))
+    return channelLabel(credentialState.channels.find((c) => "channel:" + c.channelId === grantee)?.name, grantee);
+  const id = grantee.startsWith("personal:") ? scopePerson(grantee) : grantee;
   const member = credentialState.directory.find((m) => m.principalId === id || m.slackId === id);
   return member ? member.displayName + " (" + id + ")" : grantee;
 }
@@ -233,17 +233,19 @@ function show(view: AdminPage, data: Data) {
     scope: view.orgScope,
     listMessage: "",
     listRetry: false,
+    loading: false,
   });
-  s.rows = usageRows = data.serviceCredentials || [];
+  s.rows = data.serviceCredentials || [];
   if (!s.open) s.baseline = JSON.stringify(s.collect());
   draw();
+  void loadScopeLabels(s.rows.flatMap((c: Data) => c.grantees || [])).then(draw);
   void loadUsage(view);
 }
 async function loadUsage(view: AdminPage) {
-  if (!usageRows.length) return;
-  const rows = usageRows;
+  const rows = credentialState.rows;
+  if (!rows.length) return;
   const result = await view.api("GET", scopeUrl(view, "/credential-usage"));
-  if (!view.current() || rows !== usageRows) return;
+  if (!view.current() || rows !== credentialState.rows) return;
   const summaries = new Map<string, Data>(
     (result.data?.summaries || []).map((summary: Data) => [summary.slug, summary]),
   );
@@ -255,7 +257,7 @@ async function loadUsage(view: AdminPage) {
   draw();
 }
 export async function loadCredentials(view: AdminPage) {
-  Object.assign(credentialState, { rows: [], listMessage: "Loading credentials…", listRetry: false });
+  Object.assign(credentialState, { rows: [], listMessage: "", listRetry: false, loading: true });
   keychain = null;
   draw();
   if (view.fullAdmin)
@@ -268,7 +270,7 @@ export async function loadCredentials(view: AdminPage) {
   if (!view.current()) return;
   if (!r.ok) {
     const listMessage = r.status === 403 ? "You don't administer this scope." : "Could not load credentials.";
-    return Object.assign(credentialState, { listMessage, listRetry: true }).render();
+    return Object.assign(credentialState, { listMessage, listRetry: true, loading: false }).render();
   }
   show(view, r.data);
 }
@@ -389,7 +391,7 @@ export const credentialActions = () =>
       class="btn primary"
       type="button"
       id="sc-add"
-      ?disabled=${!!credentialState.listMessage}
+      ?disabled=${!!credentialState.listMessage || credentialState.loading}
       @click=${() => openEditor(null)}
     >
       + Add credential
@@ -406,11 +408,11 @@ export const keychainCard = () => {
     { id: "card-personal-keychains", action: html`<a class="viewlink" href=${page.href("users")}>View users ›</a>` },
   );
 };
-const plural = (n: number, label: string) => n + " " + label + (n === 1 ? "" : "s");
+const plural = (n: number, label: string, many = label + "s") => n + " " + (n === 1 ? label : many);
 const granteeCount = (grantees: string[]) => {
   const channels = grantees.filter((g) => g.startsWith("channel:")).length;
   const people = grantees.length - channels;
-  return [people ? people + (people === 1 ? " person" : " people") : "", channels ? plural(channels, "channel") : ""]
+  return [people ? plural(people, "person", "people") : "", channels ? plural(channels, "channel") : ""]
     .filter(Boolean)
     .join(", ");
 };
@@ -485,6 +487,7 @@ const credentialGroups: [string, string, (c: Data) => boolean][] = [
   ["From the deployment", "Configured outside this page. Read-only here.", (c) => c.source === "deployment"],
 ];
 function credentialRows() {
+  if (credentialState.loading) return skeletonCards("Loading credentials…");
   if (credentialState.listMessage)
     return html`${credentialState.listMessage}${credentialState.listRetry ? html`<button class="btn" type="button" style="margin-inline-start: 8px" @click=${() => loadCredentials(page)}>Retry</button>` : null}`;
   if (!credentialState.rows.length) return "No credentials configured.";
@@ -541,7 +544,7 @@ function pickerRows() {
   }${people.length > 30 ? html`<div class="sc-picker-more">${"…" + (people.length - 30) + " more — keep typing"}</div>` : null}${
     channels.length
       ? html`<div class="sc-picker-group">Channels</div>
-          ${channels.slice(0, 15).map((c) => item(c.scopeId, c.label ? "#" + c.label.replace(/^#/, "") + " (" + c.scopeId + ")" : c.scopeId, false))}`
+          ${channels.slice(0, 15).map((c) => item(c.scopeId, channelLabel(c.label, c.scopeId), false))}`
       : null
   }${channels.length > 15 ? html`<div class="sc-picker-more">${"…" + (channels.length - 15) + " more channels — keep typing"}</div>` : null}`;
 }
@@ -569,7 +572,8 @@ const cdField = (
 export function credentialsCard() {
   const s = credentialState;
   const env = s.draft.delivery === "env";
-  const cap = s.capability();
+  const body = s.collect();
+  const cap = s.capability(body);
   return html`<div class=${classMap({ "settings-stack": true, dirty: s.dirty })} id="card-service-credentials">
     <div id="sc-list" role="status" aria-live="polite" class=${credentialState.rows.length ? "" : "hint"}>
       ${credentialRows()}
@@ -710,9 +714,9 @@ export function credentialsCard() {
                         </div>`
                   }
                   ${
-                    !s.draft.org && s.grantees().length
+                    !s.draft.org && body.grantees.length
                       ? html`<div class="identity-chips" id="sc-people-chips">
-                          ${s.grantees().map((id) => html`<span class="identity-chip">${label(id)}${grantTag(id)}</span>`)}
+                          ${body.grantees.map((id: string) => html`<span class="identity-chip">${label(id)}${grantTag(id)}</span>`)}
                         </div>`
                       : null
                   }`

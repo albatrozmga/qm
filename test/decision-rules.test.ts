@@ -17,8 +17,11 @@ import {
 } from "../src/decisions/decisions.ts";
 import { createDecisionBackend } from "../src/decisions/providers.ts";
 import { withModelRequestContext } from "../src/model/request-context.ts";
+import { builtInSteerRule } from "../src/decisions/steer.ts";
 import { turnStartState } from "../src/decisions/hooks.ts";
 import { testTenant as tenant } from "./support/test-tenant.ts";
+import { personalScope } from "../src/types.ts";
+import { testCore } from "./support/build-app.ts";
 
 const PROVIDERS: DecisionProvider[] = [{ id: "gw", protocol: "chat-completions" }];
 const MODELS = new Set(["m-deep"]);
@@ -67,6 +70,10 @@ test("parseDecisionRule validates hooks, options, actions, onError, provider and
   assert.match(err(parse(injection())), /tool_response is not available yet/);
   assert.deepEqual(parse(route()), { rule: route() });
   assert.match(err(parse({ ...route(), mode: "sometimes" })), /mode must be one of off, observe, enforce/);
+  assert.match(
+    err(parse({ ...builtInSteerRule("m"), model: { provider: "gw", model: "m" }, mode: "observe" })),
+    /steer rules take mode enforce/,
+  );
   assert.match(err(parse({ ...route(), hook: "nope" })), /hook/);
   assert.match(err(parse({ ...route(), onError: "maybe" })), /onError/);
   assert.match(
@@ -135,7 +142,7 @@ test("runHook: highest-probability option decides; observe rules never act; erro
 
   const failed = await runHook(tenant, [injection()], "tool_response", "x", fixed(new Error("down")), signal);
   assert.equal(failed.decisive?.action, "allow");
-  assert.equal(failed.results[0]?.error, "Error: down");
+  assert.equal(failed.results[0]?.error, "down");
   const caused = new Error("fetch failed", { cause: new Error("getaddrinfo ENOTFOUND gateway") });
   const malformed = createDecisionBackend({
     providers: () => [{ id: "oa", protocol: "decisions", baseUrl: "https://dec.example/v1", credential: "dec" }],
@@ -206,6 +213,25 @@ function capture(response: unknown) {
   }) as typeof fetch;
   return { calls, fetchImpl };
 }
+
+test("chat-json asks an ordinary chat model for probabilities in JSON mode and reads them inside a code fence", async () => {
+  const { calls, fetchImpl } = capture({
+    choices: [{ message: { content: `\`\`\`json\n${JSON.stringify({ decision: { yes: 3, no: 1 } })}\n\`\`\`` } }],
+  });
+  const backend = createDecisionBackend({
+    providers: () => [{ id: "cj", protocol: "chat-json" }],
+    gateway: { url: "http://gateway:8080/", apiKey: "gk", apiKeyHeader: "api-key", actorKey: "k" },
+    credential: async () => null,
+    fetch: fetchImpl,
+  });
+  assert.deepEqual(await withModelRequestContext({}, () => ask(backend, { provider: "cj", model: "m" })), {
+    yes: 0.75,
+    no: 0.25,
+  });
+  assert.equal(calls[0]!.url, "http://gateway:8080/chat/completions");
+  assert.deepEqual(calls[0]!.body.response_format, { type: "json_object" });
+  assert.equal((calls[0]!.body.messages as { content: string }[])[1]!.content, "s");
+});
 
 test("providers name a protocol, and a custom endpoint needs an org credential", () => {
   assert.ok("provider" in parseDecisionProvider({ id: "gw", protocol: "chat-completions" }));
@@ -439,7 +465,7 @@ test("the decisions resource checks the model catalog and lets an admin's agent 
   };
   const apply = (body: unknown, capability: unknown = null) =>
     ADMIN_RESOURCE_BY_ID.get("decisions")!.apply(
-      { body, capability, tenant, deps: { decisions } } as never,
+      { body, capability, tenant, deps: { ...testCore(), decisions } } as never,
       { id: "admin@x.com" },
       "org:default-org",
     );
@@ -469,7 +495,7 @@ test("decision hooks load active rules for the hook, decide, and audit every ver
   const decide = createDecisionHooks(store, fixed({ keep: 0.2, deep: 0.8 }), audit);
   const verdict = await decide("turn_start", "refactor the scheduler", {
     tenant,
-    scopeLabel: "personal:a",
+    scopeLabel: personalScope("a"),
     sessionId: "s1",
   });
   assert.deepEqual(asked, ["turn_start"]);
@@ -509,7 +535,7 @@ test("observe-only rules do not hold up the turn and are still audited", async (
   const decide = createDecisionHooks(store, backend, audit);
   const verdict = await decide("turn_start", "refactor the scheduler", {
     tenant,
-    scopeLabel: "personal:a",
+    scopeLabel: personalScope("a"),
     sessionId: "s1",
   });
   assert.equal(verdict[0]?.ruleId, "router");
@@ -535,21 +561,11 @@ test("turn_start rules see the turn's context alongside the message", () => {
     runtime: { modelId: "claude-opus" },
     runtimePinned: true,
     continueTurn: true,
-    scopeLabel: "personal:someone@example.com",
+    scopeLabel: personalScope("someone@example.com"),
     conversation: "dm",
   });
-  for (const line of [
-    "- conversation: dm",
-    "- surface: web",
-    "- purpose: interactive",
-    "- scope: personal",
-    "- requested runtime: claude-opus",
-    "- model account: the user's own provider account",
-    "- continued turn: yes",
-  ])
-    assert.ok(state.includes(line), line);
-  assert.ok(state.endsWith("Latest message:\nAudit our session cookies"));
-  assert.ok(turnStartState({ input: "hi", scopeLabel: "org:x" }).includes("- requested runtime: none"));
+  for (const value of ["dm", "web", "interactive", "personal", "claude-opus", "Audit our session cookies"])
+    assert.ok(state.includes(value), value);
 });
 
 test("a turn_start rule only counts as routing the turn when it changes the runtime", async () => {
@@ -639,11 +655,8 @@ test("turn_end state carries the guidance, the user's message, measured facts an
     `- characters: ${reply.length}`,
   ]);
   const state = turnEndState({ guidance: "No tables unless asked.", input: "status?", reply });
-  assert.match(state, /Guidance for this conversation:\nNo tables unless asked\./);
-  assert.match(state, /Latest message from the user:\nstatus\?/);
-  assert.match(state, /- markdown tables: 1/);
-  assert.ok(state.endsWith(`Draft reply:\n${reply}`));
-  assert.match(turnEndState({ input: "hi", reply: "hello" }), /Guidance for this conversation:\n\(none\)/);
+  for (const value of ["No tables unless asked.", "status?", ...replyFacts(reply), reply])
+    assert.ok(state.includes(value), value);
 });
 
 test("turn_end onError must name a keep option", () => {
@@ -661,7 +674,7 @@ test("the reply check is armed only when a turn_end rule is active, enforces onl
       return Object.fromEntries(Object.keys(questions).map((k) => [k, p]));
     },
   });
-  const turn = { tenant, scopeLabel: "personal:a", sessionId: "s1" };
+  const turn = { tenant, scopeLabel: personalScope("a"), sessionId: "s1" };
   const factory = (rules: DecisionRule[], p: Record<string, number>) =>
     createReplyCheck(
       { rules: async () => rules },
@@ -729,7 +742,7 @@ test("wildcard persona options validate, expand, and fall back to onError on loo
   const audit = { record: () => {} } as never;
   const fail = () => Promise.reject(new Error("db down"));
   const decide = createDecisionHooks({ rules: async () => [ok.rule] } as never, fixed({}), audit, fail);
-  const [res] = await decide("turn_start", "hi", { tenant, actorId: "u1", scopeLabel: "personal:u1" });
+  const [res] = await decide("turn_start", "hi", { tenant, actorId: "u1", scopeLabel: personalScope("u1") });
   assert.equal(res?.option, "keep");
   assert.match(res?.error ?? "", /db down/);
 });

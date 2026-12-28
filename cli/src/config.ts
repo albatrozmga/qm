@@ -15,13 +15,13 @@ import {
   type ServiceName,
 } from "./services.ts";
 import {
+  type DeployableSandboxBackend,
   hostingProviderChoices,
-  isSandboxBackendId,
+  isDeployableSandboxBackend,
   isTarget,
-  type SandboxBackendId,
   type Target,
   SANDBOX_BACKEND_POLICY,
-  SANDBOX_BACKENDS,
+  sandboxBackendChoices,
   targetsAllowingSandboxBackend,
 } from "./providers.ts";
 import { githubRepoUrl, isGitBranchName } from "./render-source.ts";
@@ -53,7 +53,7 @@ export interface PluginEntry {
 }
 
 export interface SandboxConfig {
-  backend?: SandboxBackendId;
+  backend?: DeployableSandboxBackend;
   app?: string;
   image?: string;
   baseImage?: string;
@@ -90,7 +90,6 @@ export interface RenderConfig {
   storage: { plan: string; diskSizeGB: number };
   workspaceId: string;
   region: "oregon" | "ohio" | "virginia" | "frankfurt" | "singapore";
-  appRegion?: RenderConfig["region"];
   corePlan: string;
   servicePlan: string;
   postgresPlan: string;
@@ -338,7 +337,7 @@ interface PropSpan {
   valueEnd: number;
 }
 
-function objectProps(s: string, objStart: number): { props: PropSpan[]; openBrace: number; closeBrace: number } {
+function objectProps(s: string, objStart: number): { props: PropSpan[]; openBrace: number } {
   let i = skipWs(s, objStart);
   if (s[i] !== "{") throw new CliError("config value is not an object");
   const openBrace = i;
@@ -347,7 +346,7 @@ function objectProps(s: string, objStart: number): { props: PropSpan[]; openBrac
   for (;;) {
     i = skipWs(s, i);
     if (i >= s.length) throw new CliError("config object is not closed");
-    if (s[i] === "}") return { props, openBrace, closeBrace: i };
+    if (s[i] === "}") return { props, openBrace };
     if (s[i] !== '"') throw new CliError("config object has a non-string key");
     const keyEnd = scanString(s, i);
     const key = JSON.parse(s.slice(i, keyEnd)) as string;
@@ -374,72 +373,42 @@ function applyEdits(raw: string, edits: ConfigEdit[]): string {
   return out;
 }
 
-function updateConfigStringMap(raw: string, key: string, updates: Record<string, string>): string {
+function insertProps(obj: { props: PropSpan[]; openBrace: number }, entries: Array<[string, string]>): ConfigEdit {
+  const body = entries.map(([key, text]) => `${JSON.stringify(key)}: ${text}`).join(", ");
+  return { start: obj.openBrace + 1, end: obj.openBrace + 1, text: obj.props.length ? ` ${body},` : ` ${body} ` };
+}
+
+export function updateConfigStrings(raw: string, path: string[], updates: Record<string, string>): string {
   const stripped = stripJsonComments(raw);
-  const root = objectProps(stripped, 0);
-  const edits: ConfigEdit[] = [];
-  const entry = ([k, v]: [string, string]): string => `${JSON.stringify(k)}: ${JSON.stringify(v)}`;
-  const property = root.props.find((p) => p.key === key);
-  if (property) {
-    const obj = objectProps(stripped, property.valueStart);
-    const missing: Array<[string, string]> = [];
-    for (const [k, v] of Object.entries(updates)) {
-      const prop = obj.props.find((p) => p.key === k);
-      if (prop) edits.push({ start: prop.valueStart, end: prop.valueEnd, text: JSON.stringify(v) });
-      else missing.push([k, v]);
-    }
-    if (missing.length) {
-      const body = missing.map(entry).join(", ");
-      const text = obj.props.length ? ` ${body},` : ` ${body} `;
-      edits.push({ start: obj.openBrace + 1, end: obj.openBrace + 1, text });
-    }
-  } else {
-    const body = Object.entries(updates).map(entry).join(", ");
-    const text = `${root.props.length ? "," : ""}\n  ${JSON.stringify(key)}: { ${body} }\n`;
-    edits.push({ start: root.closeBrace, end: root.closeBrace, text });
+  let obj = objectProps(stripped, 0);
+  for (const key of path) {
+    const prop = obj.props.find((p) => p.key === key);
+    if (!prop) return updateConfigStrings(applyEdits(raw, [insertProps(obj, [[key, "{}"]])]), path, updates);
+    obj = objectProps(stripped, prop.valueStart);
   }
+  const edits: ConfigEdit[] = [];
+  const missing: Array<[string, string]> = [];
+  for (const [key, value] of Object.entries(updates)) {
+    const prop = obj.props.find((p) => p.key === key);
+    if (prop) edits.push({ start: prop.valueStart, end: prop.valueEnd, text: JSON.stringify(value) });
+    else missing.push([key, JSON.stringify(value)]);
+  }
+  if (missing.length) edits.push(insertProps(obj, missing));
   return applyEdits(raw, edits);
 }
 
-export const updateConfigImageOverrides = (raw: string, updates: Record<string, string>): string =>
-  updateConfigStringMap(raw, "imageOverrides", updates);
-
-export function updateConfigCoreEnv(raw: string, updates: Record<string, string>): string {
-  const stripped = stripJsonComments(raw);
-  const root = objectProps(stripped, 0);
-  const edits: ConfigEdit[] = [];
-  const envProp = root.props.find((p) => p.key === "env");
-  if (!envProp) throw new CliError('config has no top-level "env" object');
-  const env = objectProps(stripped, envProp.valueStart);
-  const coreProp = env.props.find((p) => p.key === "core");
-  if (!coreProp) throw new CliError('config has no "env.core" object');
-  const core = objectProps(stripped, coreProp.valueStart);
-  const missing: Array<[string, string]> = [];
-  for (const [key, value] of Object.entries(updates)) {
-    const prop = core.props.find((p) => p.key === key);
-    if (prop) edits.push({ start: prop.valueStart, end: prop.valueEnd, text: JSON.stringify(value) });
-    else missing.push([key, value]);
+function readConfigJson(path: string): unknown {
+  try {
+    return parseConfigJson(readFileSync(path, "utf8"));
+  } catch (e) {
+    throw new CliError(`${path} is not valid JSON: ${errMessage(e)}`);
   }
-  if (missing.length) {
-    const body = missing.map(([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value)}`).join(", ");
-    edits.push({
-      start: core.openBrace + 1,
-      end: core.openBrace + 1,
-      text: core.props.length ? ` ${body},` : ` ${body} `,
-    });
-  }
-  return applyEdits(raw, edits);
 }
 
 export function loadConfigAt(path: string, overrides?: { target?: Target }): { config: QmConfig; path: string } {
   const abs = resolve(path);
   if (!existsSync(abs)) throw new CliError(`config file not found: ${path}`);
-  let raw: unknown;
-  try {
-    raw = parseConfigJson(readFileSync(abs, "utf8"));
-  } catch (e) {
-    throw new CliError(`${abs} is not valid JSON: ${errMessage(e)}`);
-  }
+  let raw = readConfigJson(abs);
   if (overrides?.target !== undefined) {
     if (!isPlainObject(raw)) throw new CliError(`${abs}: expected a JSON object`);
     raw = { ...raw, target: overrides.target };
@@ -511,13 +480,9 @@ function validateSecurityScreen(raw: unknown, path: string): SecurityScreenConfi
 }
 
 export function readConfigOrgId(path: string): string | undefined {
-  try {
-    const raw = parseConfigJson(readFileSync(path, "utf8"));
-    const orgId = isPlainObject(raw) ? raw.orgId : undefined;
-    return typeof orgId === "string" && validOrgId(orgId) ? orgId : undefined;
-  } catch {
-    return undefined;
-  }
+  const raw = readConfigJson(path);
+  const orgId = isPlainObject(raw) ? raw.orgId : undefined;
+  return typeof orgId === "string" && validOrgId(orgId) ? orgId : undefined;
 }
 
 const VALID_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set([
@@ -845,6 +810,8 @@ function validateModelProvider(config: QmConfig, path: string): void {
   }
 }
 
+export const validEmailAddress = (value: string): boolean => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value);
+
 const validEmailDomain = (value: string): boolean => {
   if (value.length > 253 || !value.includes(".")) return false;
   return value
@@ -894,10 +861,7 @@ function validateBrokerTrust(config: QmConfig, path: string, secrets?: ReadonlyM
     .split(",")
     .map((email) => email.trim())
     .filter(Boolean);
-  if (
-    !allowed.length ||
-    allowed.some((email) => isMissingOrPlaceholder(email) || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
-  ) {
+  if (!allowed.length || allowed.some((email) => isMissingOrPlaceholder(email) || !validEmailAddress(email))) {
     throw new CliError(
       `${path}: the built-in auth broker requires env.auth.AUTH_ALLOWED_EMAIL_DOMAIN or a valid AUTH_ALLOWED_EMAILS in the target secret store — without one, anybody with an inbox could sign in`,
     );
@@ -947,7 +911,7 @@ export function validatePortalTrust(config: QmConfig, path = "config", secrets?:
       `${path}: env.core.OIDC_ALLOWED_EMAIL_DOMAIN must be a valid, non-placeholder email domain when set`,
     );
   }
-  if (allowedEmails.some((email) => isMissingOrPlaceholder(email) || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))) {
+  if (allowedEmails.some((email) => isMissingOrPlaceholder(email) || !validEmailAddress(email))) {
     throw new CliError(`${path}: env.core.OIDC_ALLOWED_EMAILS must contain valid, non-placeholder email addresses`);
   }
   if ((domain || allowedEmails.length) && (env.OIDC_PRINCIPAL_CLAIM ?? "email") !== "email") {
@@ -1202,16 +1166,7 @@ function validateAws(
   let deployBranch: string | undefined;
   if (raw["deployBranch"] !== undefined) {
     deployBranch = requiredString(raw["deployBranch"], "deployBranch");
-    const segments = deployBranch.split("/");
-    if (
-      deployBranch.length > 255 ||
-      deployBranch.startsWith("refs/") ||
-      deployBranch.includes("..") ||
-      !/^[A-Za-z0-9._/-]+$/.test(deployBranch) ||
-      segments.some(
-        (segment) => !segment || segment.startsWith(".") || segment.endsWith(".") || segment.endsWith(".lock"),
-      )
-    ) {
+    if (deployBranch.startsWith("refs/") || !isGitBranchName(deployBranch)) {
       throw new CliError(`${path}: "aws.deployBranch" must be a valid git branch name (not a refs/* path)`);
     }
   }
@@ -1500,7 +1455,6 @@ function validateRender(raw: unknown, path: string): RenderConfig {
   const allowed = new Set([
     "workspaceId",
     "region",
-    "appRegion",
     "corePlan",
     "servicePlan",
     "postgresPlan",
@@ -1539,9 +1493,6 @@ function validateRender(raw: unknown, path: string): RenderConfig {
   if (typeof region !== "string" || !regions.includes(region)) {
     throw new CliError(`${path}: render.region must be a Render region`);
   }
-  const appRegion = raw.appRegion;
-  if (appRegion !== undefined && (typeof appRegion !== "string" || !regions.includes(appRegion)))
-    throw new CliError(`${path}: render.appRegion must be a Render region`);
   const postgresDiskSizeGB = raw.postgresDiskSizeGB ?? 10;
   if (typeof postgresDiskSizeGB !== "number" || !Number.isInteger(postgresDiskSizeGB) || postgresDiskSizeGB < 1) {
     throw new CliError(`${path}: render.postgresDiskSizeGB must be a positive integer`);
@@ -1554,28 +1505,11 @@ function validateRender(raw: unknown, path: string): RenderConfig {
     storage,
     workspaceId,
     region: region as RenderConfig["region"],
-    ...(appRegion === undefined ? {} : { appRegion: appRegion as RenderConfig["region"] }),
     corePlan: plan("corePlan", raw.corePlan ?? "2c-4g"),
     servicePlan: plan("servicePlan", raw.servicePlan ?? "0.5c-512mb"),
     postgresPlan: plan("postgresPlan", raw.postgresPlan ?? "0.5c-1g", false),
     postgresDiskSizeGB,
   };
-}
-
-export function updateConfigUrls(raw: string, updates: { publicUrl: string; apiUrl: string }): string {
-  const root = objectProps(stripJsonComments(raw), 0);
-  const edits: ConfigEdit[] = [];
-  for (const [key, value] of Object.entries(updates)) {
-    const property = root.props.find((entry) => entry.key === key);
-    if (property) edits.push({ start: property.valueStart, end: property.valueEnd, text: JSON.stringify(value) });
-    else
-      edits.push({
-        start: root.openBrace + 1,
-        end: root.openBrace + 1,
-        text: `\n  ${JSON.stringify(key)}: ${JSON.stringify(value)},`,
-      });
-  }
-  return applyEdits(raw, edits);
 }
 
 function validateSandbox(raw: unknown, path: string, target: Target): SandboxConfig | undefined {
@@ -1591,9 +1525,8 @@ function validateSandbox(raw: unknown, path: string, target: Target): SandboxCon
   };
   const out: SandboxConfig = target === "render" ? { backend: "render" } : {};
   if (o["backend"] !== undefined) {
-    if (!isSandboxBackendId(o["backend"])) {
-      const choices = Object.entries(SANDBOX_BACKENDS).map(([id, label]) => (label ? `"${id}" (${label})` : `"${id}"`));
-      throw new CliError(`${path}: "sandbox.backend" must be ${choices.slice(0, -1).join(", ")}, or ${choices.at(-1)}`);
+    if (!isDeployableSandboxBackend(o["backend"])) {
+      throw new CliError(`${path}: "sandbox.backend" must be ${sandboxBackendChoices()}`);
     }
     out.backend = o["backend"];
   }

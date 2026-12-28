@@ -74,7 +74,7 @@ export type FetchLike = (
 
 const realFetch: FetchLike = (url, init) => publicFetch(url, { ...init, signal: AbortSignal.timeout(15_000) });
 
-function parseScopes(raw: unknown): string[] | undefined {
+function grantedScopesOf(raw: unknown): string[] | undefined {
   if (Array.isArray(raw)) return raw.map(String);
   if (typeof raw === "string" && raw.trim()) return raw.trim().split(/\s+/);
   return undefined;
@@ -89,7 +89,7 @@ function toToken(
   const access = String(raw.access_token ?? "");
   const refresh = raw.refresh_token ? String(raw.refresh_token) : fallbackRefresh;
   const expiresIn = typeof raw.expires_in === "number" ? raw.expires_in : undefined;
-  const scopes = grantedScopes ?? parseScopes(raw.scope);
+  const scopes = grantedScopes ?? grantedScopesOf(raw.scope);
   return {
     accessToken: access,
     ...(refresh ? { refreshToken: refresh } : {}),
@@ -202,20 +202,16 @@ const googleExchange: OAuthExchangeAdapter = async (args) => {
 const microsoftExchange: OAuthExchangeAdapter = async (args) => {
   const { client, accountType } = args;
   const { hosts, token, raw } = await defaultExchange(args);
-  if (accountType === "company" && client.tenantId) {
-    const idToken = typeof raw?.id_token === "string" ? raw.id_token : "";
-    let claims: Record<string, unknown> | undefined;
-    try {
-      if (idToken) claims = decodeJwt(idToken);
-    } catch (e) {
-      swallow("microsoft id_token decode", e);
-    }
-    const tid = typeof claims?.tid === "string" ? claims.tid : "";
-    if (tid.toLowerCase() !== client.tenantId.toLowerCase()) {
+  if (accountType !== "personal" && client.tenantId) {
+    if (typeof raw?.id_token !== "string")
       throw new Error(
-        `connected account is not in the ${client.tenantId} tenant — pick your company Microsoft account`,
+        `Microsoft returned no id_token, so the account cannot be shown to be in the ${client.tenantId} tenant: the client's scopes must include openid`,
       );
-    }
+    const { tid } = decodeJwt(raw.id_token);
+    if (typeof tid !== "string" || tid.toLowerCase() !== client.tenantId.toLowerCase())
+      throw new Error(
+        `connected account (tid: ${tid ?? "none"}) is not in the ${client.tenantId} tenant — pick your company Microsoft account`,
+      );
   }
   return { hosts, token };
 };
@@ -243,7 +239,7 @@ const slackExchange: OAuthExchangeAdapter = async ({ provider, client, code, red
   const authedUser = (raw.authed_user ?? {}) as Record<string, unknown>;
   const access = String(authedUser.access_token ?? raw.access_token ?? "");
   if (!access) throw new Error("slack oauth returned no usable token (no user or bot token granted)");
-  const grantedScopes = parseScopes(authedUser.scope) ?? parseScopes(raw.scope);
+  const grantedScopes = grantedScopesOf(authedUser.scope) ?? grantedScopesOf(raw.scope);
   return { hosts: provider.hosts, token: { accessToken: access, ...(grantedScopes ? { grantedScopes } : {}) } };
 };
 
@@ -312,6 +308,44 @@ export const PROVIDERS: Record<string, OAuthProviderConfig> = {
     },
   },
 
+  microsoft: {
+    label: "Microsoft 365",
+    hosts: ["graph.microsoft.com"],
+    authUrl: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+    tokenUrl: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+    scopes: [
+      "openid",
+      "offline_access",
+      "User.Read",
+      "Mail.ReadWrite",
+      "Mail.Send",
+      "Calendars.ReadWrite",
+      "Files.ReadWrite.All",
+      "Sites.Read.All",
+      "Tasks.ReadWrite",
+    ],
+    clientIdEnv: "MICROSOFT_OAUTH_CLIENT_ID",
+    clientSecretEnv: "MICROSOFT_OAUTH_CLIENT_SECRET",
+    redirectPath: "microsoft/callback",
+    consentMode: "standard",
+    egressRule: ["graph.microsoft.com", "login.microsoftonline.com"],
+    exchange: microsoftExchange,
+    setupGuide: {
+      console: "Microsoft Entra admin center → App registrations",
+      url: "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
+      steps: [
+        "Open the app registration people sign in with (or create a Web app registration).",
+        "Under Authentication, add the redirect URI shown below as a Web redirect URI.",
+        "Under API permissions, add the Microsoft Graph delegated permissions openid, offline_access, User.Read, Mail.ReadWrite, Mail.Send, Calendars.ReadWrite, Files.ReadWrite.All, Sites.Read.All and Tasks.ReadWrite.",
+        "Choose Grant admin consent so people connect at sign-in without a consent prompt.",
+        "Under Certificates & secrets, create a client secret, then paste the Application (client) ID + secret below.",
+        "Optionally set MICROSOFT_TENANT_ID to your directory (tenant) ID so only your organization's accounts connect, except connections explicitly marked personal.",
+      ],
+      scopesRationale:
+        "Mail.ReadWrite/Mail.Send back Outlook mail, Calendars.ReadWrite the calendar, Files.ReadWrite.All OneDrive and SharePoint files, Sites.Read.All SharePoint sites, Tasks.ReadWrite To Do; openid identifies the tenant, offline_access keeps the connection after the session ends.",
+    },
+  },
+
   slack: {
     label: "Slack",
     hosts: ["slack.com"],
@@ -320,8 +354,10 @@ export const PROVIDERS: Record<string, OAuthProviderConfig> = {
     scopes: [
       "users:read",
       "channels:read",
+      "channels:write",
       "channels:history",
       "groups:read",
+      "groups:write",
       "groups:history",
       "im:read",
       "im:write",
@@ -330,6 +366,7 @@ export const PROVIDERS: Record<string, OAuthProviderConfig> = {
       "mpim:write",
       "mpim:history",
       "chat:write",
+      "files:write",
       "canvases:read",
       "canvases:write",
       "search:read",
@@ -355,7 +392,7 @@ export const PROVIDERS: Record<string, OAuthProviderConfig> = {
         "Paste the Client ID + Client secret below.",
       ],
       scopesRationale:
-        "User-token scopes let the agent read/post, search, and edit canvases as the connecting user, not a bot.",
+        "As the connecting user, the agent can read, post, search, edit canvases, and create and manage public and private channels.",
     },
   },
 
@@ -469,44 +506,6 @@ export const PROVIDERS: Record<string, OAuthProviderConfig> = {
     },
   },
 
-  microsoft: {
-    label: "Microsoft 365",
-    hosts: ["graph.microsoft.com"],
-    authUrl: "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize",
-    tokenUrl: "https://login.microsoftonline.com/organizations/oauth2/v2.0/token",
-    scopes: [
-      "openid",
-      "email",
-      "offline_access",
-      "User.Read",
-      "Mail.ReadWrite",
-      "Mail.Send",
-      "Calendars.ReadWrite",
-      "Files.ReadWrite.All",
-      "Sites.Read.All",
-      "Tasks.ReadWrite",
-    ],
-    clientIdEnv: "MICROSOFT_OAUTH_CLIENT_ID",
-    clientSecretEnv: "MICROSOFT_OAUTH_CLIENT_SECRET",
-    redirectPath: "microsoft/callback",
-    consentMode: "standard",
-    egressRule: ["graph.microsoft.com", "login.microsoftonline.com"],
-    exchange: microsoftExchange,
-    setupGuide: {
-      console: "Microsoft Entra admin center → App registrations",
-      url: "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
-      steps: [
-        "Register an application (supported account types: accounts in any organizational directory).",
-        "Under Authentication, add a Web platform with the redirect URI shown below.",
-        "Under API permissions, add delegated Microsoft Graph permissions matching the scopes below, then grant admin consent.",
-        "Under Certificates & secrets, create a client secret (paste its Value, not its ID).",
-        "Paste the Application (client) ID + client secret below. Optionally set MICROSOFT_TENANT_ID to pin company connections to your tenant.",
-      ],
-      scopesRationale:
-        "Mail.ReadWrite/Mail.Send back Outlook mail, Calendars.ReadWrite the calendar, Files.ReadWrite.All OneDrive, Sites.Read.All SharePoint reads, Tasks.ReadWrite To Do; openid+email identify the account, offline_access issues the refresh token.",
-    },
-  },
-
   x: {
     label: "X",
     hosts: ["api.x.com"],
@@ -562,6 +561,10 @@ export const PROVIDERS: Record<string, OAuthProviderConfig> = {
     },
   },
 };
+
+export function keychainRowPath(provider: string): string {
+  return `/keychain/${encodeURIComponent(provider)}`;
+}
 
 export function oauthCallbackUrl(base: string, provider: string): string {
   return `${base.replace(/\/$/, "")}/v1/connectors/oauth/${encodeURIComponent(provider)}/callback`;
@@ -661,15 +664,20 @@ export interface ResolvedClient {
 
 export type OAuthClientResolver = (provider: string, ctx: { accountType?: AccountType }) => Promise<ResolvedClient>;
 
+export async function tenantPin(provider: string, secrets: SecretSource): Promise<{ tenantId?: string }> {
+  const tenantId = provider === "microsoft" ? await secrets.get("MICROSOFT_TENANT_ID") : undefined;
+  return tenantId ? { tenantId } : {};
+}
+
 export function createSecretClientResolver(secrets: SecretSource = createEnvSecretSource()): OAuthClientResolver {
   return async (providerName) => {
     const p = PROVIDERS[providerName];
     if (!p) throw new Error(`unknown OAuth provider: ${providerName}`);
-    const [id, secret, hostedDomain, tenantId] = await Promise.all([
+    const [id, secret, hostedDomain, tenant] = await Promise.all([
       secrets.get(p.clientIdEnv),
       secrets.get(p.clientSecretEnv),
       providerName === "google" ? secrets.get("GOOGLE_WORKSPACE_DOMAIN") : undefined,
-      providerName === "microsoft" ? secrets.get("MICROSOFT_TENANT_ID") : undefined,
+      tenantPin(providerName, secrets),
     ]);
     if (!id || !secret) throw new Error(`provider not configured — set ${p.clientIdEnv} and ${p.clientSecretEnv}`);
     return {
@@ -677,7 +685,7 @@ export function createSecretClientResolver(secrets: SecretSource = createEnvSecr
       secret,
       clientRef: `env:${providerName}`,
       ...(hostedDomain ? { hostedDomain } : {}),
-      ...(tenantId ? { tenantId } : {}),
+      ...tenant,
     };
   };
 }
@@ -731,7 +739,7 @@ export function sealOAuthState(
 
 export async function openOAuthState(
   sealed: string,
-  opts: { secret: string; now?: () => number; maxAgeMs?: number },
+  opts: { secret: string | string[]; now?: () => number; maxAgeMs?: number },
 ): Promise<OAuthState> {
   if (!opts.secret) throw new Error("OAuth state secret required");
   const parsed = await verifySignedPayload(sealed, opts.secret);

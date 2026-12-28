@@ -1,11 +1,12 @@
+import { channelPair, storeChannels, storeMembers, testChannel, testMember } from "./support/directory-fixtures.ts";
 import "./support/auto-fake-sprites.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { MODEL_BUDGET_TEXT } from "../src/core/turn-error.ts";
+import { modelBudgetMessage } from "../src/core/turn-error.ts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { scopeId, type TurnRequest } from "../src/types.ts";
+import { scopeId, type TurnRequest, personalScope } from "../src/types.ts";
 import {
   noDefaultSandbox,
   selectComputer,
@@ -308,14 +309,17 @@ test("an exhausted model budget refuses the turn with a plain explanation instea
 
   const refused = await app.turn(dm("!over-budget", { idempotencyKey: "over-budget-1" }));
   assert.equal(refused.status, "refused");
+  const expectedReason = modelBudgetMessage({ personalModelAuth: true });
   assert.equal(refused.refusalKind, "model_budget");
-  assert.equal(refused.reason, MODEL_BUDGET_TEXT);
+  assert.equal(refused.reason, expectedReason);
+  assert.equal(refused.setupCard, "model_connect", "a typed turn on company access offers the connect card");
   assert.equal(await runs.activeForThread("dm:U1:t1"), null, "nothing is requeued to hit the same limit again");
 
   const found = await app.getSession(t1.sessionId!);
   const failures = found!.items.filter((e) => turnFailure(e));
   assert.equal(failures.length, 1, "the explanation survives a reload");
-  assert.equal(turnFailure(failures[0]!)!, MODEL_BUDGET_TEXT);
+  assert.equal(turnFailure(failures[0]!)!, expectedReason);
+  assert.equal(failures[0]!.body.setupCard, "model_connect", "the card survives a reload too");
   const logged = (await errors.list(tenant)).find((e) => e.category === "turn" && e.code === "model_budget");
   assert.match(logged!.message, /ExceededBudget: Team=team-a over 1d budget/, "operators keep the gateway's detail");
 });
@@ -368,13 +372,13 @@ test("activated resource defaults preserve an existing computer and stop eager p
   const built = freshApp();
   noDefaultSandbox.add(built);
   await selectComputer(built, "U1", scopeId("personal", "U1"));
-  await built.sessions.getOrCreateByThread("dm:U1:t1", "dm", "personal:U1");
+  await built.sessions.getOrCreateByThread("dm:U1:t1", "dm", personalScope("U1"));
   await built.sandboxResources.initialize();
   const boxes = spyProvisioning(built.sandbox);
   const warm = await built.app.turn(dm("!run echo warm"));
   assert.equal(warm.status, "ok", warm.reason);
   assert.equal(boxes.provisioned, 1);
-  await built.sandboxResources.setDefault("U1", "personal:U1", null);
+  await built.sandboxResources.setDefault("U1", personalScope("U1"), null);
   const next = await built.app.turn(dm("hello after unset"));
   assert.equal(next.status, "ok", next.reason);
   assert.equal(boxes.provisioned, 1);
@@ -383,7 +387,7 @@ test("activated resource defaults preserve an existing computer and stop eager p
     dm("hello", { actor: { externalId: "new-user" }, conversation: { kind: "dm", threadRef: "dm:new:t1" } }),
   );
   assert.equal(newSession.status, "ok", newSession.reason);
-  assert.equal(await built.sandboxResources.resolve("personal:new-user"), null);
+  assert.equal(await built.sandboxResources.resolve(personalScope("new-user")), null);
   assert.equal(boxes.provisioned, 1);
 });
 
@@ -476,19 +480,10 @@ test("public text phases reach run activity with exact stream offsets but are no
 
 test("an isolated channel environment does not disclose the actor's private sandbox", async () => {
   const built = freshApp({ sharingPosture: "isolated" });
-  await built.directory.replace([
-    { principalId: "U1", displayName: "One", type: "internal" },
-    { principalId: "U2", displayName: "Two", type: "internal" },
-  ]);
-  await built.directory.replaceChannels(
-    [{ channelId: "C1", name: "team" }],
-    [
-      { channelId: "C1", principalId: "U1" },
-      { channelId: "C1", principalId: "U2" },
-    ],
-  );
+  await storeMembers(built.directory, [testMember("U1", "One"), testMember("U2", "Two")]);
+  await storeChannels(built.directory, [testChannel("C1", "team")], [channelPair("C1", "U1"), channelPair("C1", "U2")]);
   const privateName = "PRIVATE-ACQUISITION-REVIEW";
-  const personal = await built.sandboxResources.create("U1", "personal:U1", "sprites", privateName);
+  const personal = await built.sandboxResources.create("U1", personalScope("U1"), "sprites", privateName);
   await selectComputer(built, "U1", "channel:C1");
   const inventory = await built.sandboxResources.list("U1", "channel:C1");
   assert.ok(inventory.sandboxes.some((sandbox) => sandbox.id === personal.id));

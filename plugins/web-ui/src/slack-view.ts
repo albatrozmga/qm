@@ -1,43 +1,74 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { CoreSession } from "./core-bridge";
+import { THINKING_STEP } from "../../chassis/src/still-working.ts";
+import { deliveredSilence, messageText, SILENCE_TOOLS, type AssistantWork, type CoreSession } from "./core-bridge.ts";
+import { activityItems } from "./items.ts";
 import { REACTION_PREFIX, splitOnce } from "./slack-text.ts";
+import { subagentRows } from "./subagent-activity.ts";
 
 export function hiddenMessage(message: AgentMessage): boolean {
   const { opener, resumeAnchor } = message as { opener?: boolean; resumeAnchor?: boolean };
   return Boolean(opener || resumeAnchor);
 }
 
+export function speakerKey(agents: boolean, message: AgentMessage): string | undefined {
+  const { role, speaker, speakerId, personaId } = message as {
+    role?: string;
+    speaker?: string;
+    speakerId?: string;
+    personaId?: string;
+  };
+  if (role === "user" || role === "user-with-attachments") return speakerId || speaker;
+  return agents && role === "assistant" ? `assistant:${personaId ?? ""}` : undefined;
+}
+
 export function continuedSpeakers(agents: boolean, rows: readonly AgentMessage[]): Set<AgentMessage> {
   const continued = new Set<AgentMessage>();
   let previous: string | undefined;
   for (const message of rows) {
-    const { role, speaker, speakerId, personaId } = message as {
-      role?: string;
-      speaker?: string;
-      speakerId?: string;
-      personaId?: string;
-    };
-    let key: string | undefined;
-    if (role === "user" || role === "user-with-attachments") key = speakerId || speaker;
-    else if (agents && role === "assistant") key = `assistant:${personaId ?? ""}`;
+    const key = speakerKey(agents, message);
     if (key && key === previous) continued.add(message);
     previous = key;
   }
   return continued;
 }
 
-export function slackAppIcon(
-  session: CoreSession | null,
-  message: AgentMessage,
-  iconUrl: string | null | undefined,
-): string | undefined {
-  const wornPersona = Boolean((message as { personaId?: string }).personaId);
-  return session?.surface === "slack" && !wornPersona ? iconUrl || undefined : undefined;
+type WorkRow = AssistantWork & { work: NonNullable<AssistantWork["work"]> };
+
+function plainReply(message: AgentMessage): message is AssistantWork {
+  const row = message as AssistantWork;
+  return (
+    row.role === "assistant" &&
+    row.persisted === true &&
+    row.stopReason === "stop" &&
+    !row.continuing &&
+    !row.via &&
+    row.supersedes === undefined
+  );
 }
 
-export function fromSomeoneElse(message: AgentMessage, viewer: string | undefined): boolean {
-  const { speakerId, overheard } = message as { speakerId?: string; overheard?: boolean };
-  return speakerId ? Boolean(viewer) && speakerId !== viewer : Boolean(overheard);
+function workOnlyRow(message: AgentMessage): message is WorkRow {
+  return (
+    plainReply(message) && Boolean(message.work) && !message.deliveredFiles?.length && !messageText(message).trim()
+  );
+}
+
+function silentRow(row: WorkRow): boolean {
+  const items = activityItems(row.work.activity);
+  return (
+    items.some(deliveredSilence) &&
+    items.every((item) => item.kind === "Reasoning" || SILENCE_TOOLS.has(item.tool ?? ""))
+  );
+}
+
+export function slackRows(messages: readonly AgentMessage[]): AgentMessage[] {
+  const rows: AgentMessage[] = [];
+  for (const message of messages) {
+    const previous = rows.at(-1);
+    const { runId } = message as AssistantWork;
+    const sameTurn = previous && plainReply(previous) && runId && previous.runId === runId;
+    if (!workOnlyRow(message) || sameTurn || !silentRow(message)) rows.push(message);
+  }
+  return rows;
 }
 
 interface SlackReaction {
@@ -89,7 +120,11 @@ export function collectReactions(
         : !reactionRows.has(m) && (m as { speaker?: string }).speaker === reaction.author,
     );
     const quote = reaction.quote.trim();
-    const target = (quote && byOwner.find((m) => textOf(m).trim().startsWith(quote))) || byOwner[0];
+    const posted = (m: AgentMessage): boolean =>
+      (m as AssistantWork).role !== "assistant" ||
+      Boolean(textOf(m).trim() || (m as AssistantWork).deliveredFiles?.length);
+    const target =
+      (quote && byOwner.find((m) => textOf(m).trim().startsWith(quote))) || byOwner.find(posted) || byOwner[0];
     if (!target) return;
     reactionRows.add(message);
     const tally = onMessage.get(target) ?? new Map<string, string[]>();
@@ -100,4 +135,14 @@ export function collectReactions(
     onMessage.set(target, tally);
   });
   return { onMessage, reactionRows };
+}
+
+export function slackBranchStatus(
+  list: readonly CoreSession[],
+  rootId: string,
+): { label: string; sessionId: string } | null {
+  const working = subagentRows(list, rootId).filter((row) => row.state === "working");
+  const row = working.find((r) => r.session.purpose?.trim()) ?? working[0];
+  if (!row) return null;
+  return { label: row.session.purpose?.trim() || THINKING_STEP, sessionId: row.session.id };
 }

@@ -1,3 +1,4 @@
+import { channelPair, privateRoom, publicRoom, seedMembers, storeChannels } from "./support/directory-fixtures.ts";
 import "./support/auto-fake-sprites.ts";
 import { test, mock, type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -11,6 +12,7 @@ import { credentialHandle } from "../src/credentials/keychain.ts";
 import { testConfig } from "./support/test-config.ts";
 import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
 import { testDatabaseUrl } from "./support/test-database.ts";
+import { personalScope } from "../src/types.ts";
 
 mock.module("./support/mock-agent.ts", {
   namedExports: {
@@ -43,7 +45,7 @@ mock.module("./support/mock-agent.ts", {
     },
   },
 });
-const { buildApp } = await import("./support/build-app.ts");
+const { buildApp, testCore } = await import("./support/build-app.ts");
 const { createServer } = await import("../src/api/server.ts");
 const SECRET = "synthetic-continuity-http-signing-key";
 const members = ["alice", "bob"].map((id) => ({ id, type: "internal" as const }));
@@ -52,8 +54,9 @@ async function fixture(t: TestContext) {
   const b = buildApp(testConfig({ signingSecret: SECRET, memoryCapture: "off" }));
   await b.config.hydrate?.();
   await b.identity.refresh();
-  await b.deploymentLayerReady;
-  await b.app.upsertDirectory(
+  await b.deploymentLayerReady();
+  await seedMembers(
+    b.app,
     ["alice", "bob", "stranger"].map((principalId) => ({
       principalId,
       displayName: principalId,
@@ -61,27 +64,25 @@ async function fixture(t: TestContext) {
     })),
   );
   const roster = (ids: string[]) =>
-    b.directory.replaceChannels(
-      [{ channelId: "public-room", name: "public-room", isPrivate: false }],
-      ids.map((principalId) => ({ channelId: "public-room", principalId })),
+    storeChannels(
+      b.directory,
+      [publicRoom("public-room", "public-room")],
+      ids.map((principalId) => channelPair("public-room", principalId)),
     );
   await roster(["alice", "bob"]);
   await b.config.setSharingPosture("org:default-org", "open");
   const sharedSandbox = await b.sandboxResources.create("alice", "channel:public-room", "sprites", "shared-proof");
   await b.sandboxResources.setDefault("alice", "channel:public-room", sharedSandbox.id);
   const server = createServer(b.app, {
+    ...testCore(b),
     replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
     signingSecret: SECRET,
-    scheduler: b.scheduler,
-    config: b.config,
-    admin: b.admin,
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   t.after(async () => {
     await new Promise<void>((r) => server.close(() => r()));
     b.scheduler.stop();
-    b.deploymentLayerRefresh.stop();
     await b.runtime.stop();
   });
   const cap = (actorId: string, scopeId: CapabilityClaims["scopeId"] = "channel:public-room") =>
@@ -89,8 +90,10 @@ async function fixture(t: TestContext) {
       {
         actorId,
         scopeId,
+        audienceScopeId: scopeId,
         members,
-        liveActor: true,
+        internalAudience: true,
+        personAuthority: true,
         exp: Date.now() + 600_000,
         destination: { type: "slack", target: "public-room", audienceScopeId: "channel:public-room" },
       },
@@ -152,7 +155,7 @@ async function fixture(t: TestContext) {
 
 test("HTTP Open continuity: personal sandbox follows owner into shared channel and back, never another member", async (t) => {
   const b = await fixture(t);
-  const resource = await b.sandboxResources.create("alice", "personal:alice", "sprites", "personal-proof");
+  const resource = await b.sandboxResources.create("alice", personalScope("alice"), "sprites", "personal-proof");
   const command = (cmd: string) => `!proof ${JSON.stringify({ id: resource.id, command: cmd })}`;
   const first = await b.turn(command("printf continuity-sentinel > proof.txt; cat proof.txt"), "alice", false);
   assert.equal(first.http, 200, JSON.stringify(first));
@@ -160,10 +163,10 @@ test("HTTP Open continuity: personal sandbox follows owner into shared channel a
   assert.equal((await b.turn(command("cat proof.txt"))).reply, "continuity-sentinel");
   assert.match((await b.turn(command("cat proof.txt"), "bob")).reply ?? "", /DENIED/);
   assert.match((await b.turn(command("cat proof.txt"), "stranger")).reply ?? "", /DENIED/);
-  await b.config.setSharingPosture("personal:alice", "isolated");
+  await b.config.setSharingPosture(personalScope("alice"), "isolated");
   assert.match((await b.turn(command("cat proof.txt"))).reply ?? "", /DENIED/);
   assert.equal((await b.turn(command("cat proof.txt"), "alice", false)).reply, "continuity-sentinel");
-  await b.config.clearSharingPosture("personal:alice");
+  await b.config.clearSharingPosture(personalScope("alice"));
   await b.roster(["bob"]);
   assert.equal((await b.turn(command("cat proof.txt"))).reply, "continuity-sentinel");
   const guests = [{ externalId: "alice" }, { externalId: "guest", isExternalGuest: true }];
@@ -175,7 +178,7 @@ test("HTTP Open continuity: personal sandbox follows owner into shared channel a
 
 test("HTTP Open continuity: only the owner or a write grantee edits; grantee edits keep the owner, notify privately, and fire with owner resources", async (t) => {
   const b = await fixture(t);
-  const resource = await b.sandboxResources.create("alice", "personal:alice", "sprites", "cron-proof");
+  const resource = await b.sandboxResources.create("alice", personalScope("alice"), "sprites", "cron-proof");
   const action = `!proof ${JSON.stringify({ id: resource.id, command: "printf cron-owner-resource" })}`;
   const owner = await b.cap("alice");
   const member = await b.cap("bob");
@@ -190,7 +193,7 @@ test("HTTP Open continuity: only the owner or a write grantee edits; grantee edi
   const shared = await b.request("POST", "/v1/share", owner, {
     type: "cron",
     id,
-    toScope: "personal:bob",
+    toScope: personalScope("bob"),
     permission: "write",
   });
   assert.equal(shared.status, 200, JSON.stringify(shared.body));
@@ -214,8 +217,11 @@ test("HTTP Open continuity: only the owner or a write grantee edits; grantee edi
     JSON.stringify(log),
   );
   assert.equal(
-    (await b.request("PATCH", `/v1/crons/${id}`, await b.cap("alice", "personal:alice"), { title: "Back in personal" }))
-      .status,
+    (
+      await b.request("PATCH", `/v1/crons/${id}`, await b.cap("alice", personalScope("alice")), {
+        title: "Back in personal",
+      })
+    ).status,
     200,
   );
   assert.equal((await b.deliveries.pending("principal")).length, 1, "owner edits do not notify themselves");
@@ -259,7 +265,7 @@ test("HTTP Open shared cron isolates synthetic owner credential and revokes reso
   );
 });
 
-test("HTTP every run of its owner writes a saved login back, cron fires and typed turns alike", async (t) => {
+test("HTTP an owner's cron fire and their own turn both write back changes to their saved login", async (t) => {
   const b = await fixture(t);
   const keychain = b.keychain!;
   const encode = (text: string) => Buffer.from(text).toString("base64");
@@ -295,21 +301,22 @@ test("HTTP every run of its owner writes a saved login back, cron fires and type
     await b.awaitFire(created.body.cron.id, owner);
     assert.deepEqual(await saved(), { ".aws/config": config, ".aws/sso/cache/session.json": session });
   }
-  await b.turn(proof(token("https://other.example", "t3"), "[profile live]"), "alice");
+  await b.turn(proof(token("https://other.example", "t3"), "[profile typed]"), "alice");
   assert.deepEqual(await saved(), {
-    ".aws/config": "[profile live]",
+    ".aws/config": "[profile typed]",
     ".aws/sso/cache/session.json": token("https://other.example", "t3"),
   });
 });
 
 for (const isPrivate of [false, true]) {
-  for (const veto of ["org:default-org", "personal:alice", "channel:public-room"]) {
+  for (const veto of ["org:default-org", personalScope("alice"), "channel:public-room"]) {
     test(`HTTP Open cron opt-out stops owner credentials before materialization (${isPrivate ? "private" : "public"}, ${veto})`, async (t) => {
       const b = await fixture(t);
       assert.ok(b.keychain);
-      await b.directory.replaceChannels(
+      await storeChannels(
+        b.directory,
         [{ channelId: "public-room", name: "public-room", isPrivate }],
-        ["alice", "bob"].map((principalId) => ({ channelId: "public-room", principalId })),
+        ["alice", "bob"].map((principalId) => channelPair("public-room", principalId)),
       );
       const credential = await b.keychain.save({
         ownerId: "alice",
@@ -350,9 +357,10 @@ for (const isPrivate of [false, true]) {
 test("HTTP private channel cron runs without its owner's keychain once the conversation isn't Open", async (t) => {
   const b = await fixture(t);
   assert.ok(b.keychain);
-  await b.directory.replaceChannels(
-    [{ channelId: "public-room", name: "private-room", isPrivate: true }],
-    ["alice", "bob"].map((principalId) => ({ channelId: "public-room", principalId })),
+  await storeChannels(
+    b.directory,
+    [privateRoom("public-room", "private-room")],
+    ["alice", "bob"].map((principalId) => channelPair("public-room", principalId)),
   );
   await b.config.setSharingPosture("org:default-org", "isolated");
   const credential = await b.keychain.save({

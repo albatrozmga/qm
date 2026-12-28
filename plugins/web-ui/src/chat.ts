@@ -1,17 +1,19 @@
-import { sideChatExcerpt } from "./side-chat-excerpt";
+import { withoutSideChatExcerpt } from "./side-chat-excerpt";
 import { createSideChatController } from "./side-chat";
-import "./slack-reply";
-import type { SlackReply } from "./slack-reply";
+import { createReadOnlySession } from "./readonly-session";
 import { assistantSidebar, assistantMessage } from "./assistant-sidebar";
 import { formatMessageTime } from "./message-time.ts";
 import { viaLine } from "./via-label.ts";
+import { replyVersions, replyVersionsPanel, replyVersionsToggle, rowEntrySeqs } from "./reply-versions.ts";
 import { messageEntrySeqs, highlightMessage } from "./message-link.ts";
 import { appEditSlug } from "../../chassis/src/app-edit";
+import { clearsChat } from "../../chassis/src/main-chat";
 import { isConnectionReturn } from "./connection-return";
 import "./onboarding-welcome";
-import { welcomeIdeasPrompt } from "./welcome-ideas";
-import { setupContent } from "./setup-widget";
+import { MODEL_BUDGET_SPENT } from "./model-connect";
+import { setupCardsIn, type SetupCard } from "./setup-cards";
 import { welcomeLayout } from "./welcome-session";
+import { captureWelcomeShown } from "./product-analytics";
 import { connectorCard } from "./connector-widget";
 import {
   activityDescription,
@@ -28,6 +30,7 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import type { Attachment } from "@earendil-works/pi-web-ui";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { SlackOutbox } from "./slack-outbox";
+import { reconnectSlackLink } from "./slack-reply";
 import { appTag, openInSurface, reactionChips, slackTitle, slackWireBubble } from "./slack-thread-view";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { UserMessageWithAttachments } from "@earendil-works/pi-web-ui";
@@ -83,11 +86,9 @@ import {
   messagesWithStreaming,
   userItemMessage,
   appendConsumedSteers,
-  withBase,
   type SessionPin,
   activeRunForThread,
   stopThreadRun,
-  api,
   approvalDecidableDuringRun,
   createRunSlot,
   hasLiveRun,
@@ -103,22 +104,23 @@ import {
   currentEarlierCount,
   forkOriginDetails,
   forkCutSeq,
+  forkCutSinceSeq,
   forkSession,
   cancelSessionGoal,
   resumeSessionGoal,
+  hideDecidedApprovals,
   inheritedRefreshItems,
   inheritedTranscript,
   loadInheritedTranscript,
   makeCoreStreamFn,
-  makeOpenerStreamFn,
   makeRunResumeStreamFn,
   type LocatedRun,
   resolveApproval,
   unresolvedApprovals,
-  runApprovalTurn,
   type RunPoll,
   TAIL_TURNS,
-  type ApprovalDecision,
+  type ApprovalAnswer,
+  type ApprovalSubmission,
   type AssistantWork,
   type CoreSession,
   type DeliveredFile,
@@ -133,17 +135,20 @@ import {
   type TurnRuntime,
   type WorkBlock,
   deleteEphemeralSession,
-  fileContentUrl,
   onChatPrefsChange,
   pinLatestPrompt,
+  sleep,
   switchedDefault,
 } from "./core-bridge";
+import { withBase, api, fileContentUrl } from "./core-fetch";
+import { approvalRecord } from "./approval-card";
 import {
   buildTimeline,
   rowArgs,
   rowTool,
   toolBody,
   toolCallArguments,
+  breaksWork,
   messageWorkTimeline,
   retractedReplies,
   workTimelineSegments,
@@ -164,10 +169,17 @@ import { deepLinkPath, sessionLink, UI_BASE } from "./deep-link";
 import type { ChatSurface, ConvCtx } from "./conv-types";
 import { errMessage, swallow } from "../../chassis/src/errors";
 import { showStateError } from "./error-banner";
-import { tellEmbedderOfFinishedTools } from "./embedder";
-import { splitLinks } from "./linkify";
+import { afterFinishedTools, tellEmbedder } from "./embedder";
 import { slackPreviewText, slackWireToPlain, stripSlackDirectives } from "./slack-text";
-import { collectReactions, continuedSpeakers, fromSomeoneElse, hiddenMessage, slackAppIcon } from "./slack-view";
+import {
+  collectReactions,
+  continuedSpeakers,
+  hiddenMessage,
+  slackBranchStatus,
+  slackRows,
+  speakerKey,
+} from "./slack-view";
+import { fromSomeoneElse, samePrincipal, speakerLayout } from "./speaker-layout";
 import { charForName } from "./emoji-picker";
 import { installMarkdownSanitizer } from "./markdown-sanitize";
 import { transcriptModel, defaultEffortForModel } from "./model-options";
@@ -178,6 +190,7 @@ import {
   brandName,
   chipBadge,
   copyText,
+  downloadText,
   formatBytes,
   relTime,
   sheenLabel,
@@ -186,12 +199,17 @@ import {
 import { icon } from "./icons";
 import { animateDetailsToggle } from "./details-motion";
 import { htmlPreviewCard } from "./html-preview";
+import { filePreviewKind } from "./file-open";
 import { audioPlayer, dataUrl, mediaFeed, mediaKind, openMediaViewer, videoThumb, type MediaItem } from "./media";
-import { checkedReplyStep, createLiveStepLine, currentStep, preStepWork } from "./live-step";
-import { appState, renderSidebarTop, switchView, syncUrlFromState } from "./shell";
-import { hasWelcomeScreen } from "./shell-state";
-import { contextsState, scopeTitle } from "./contexts";
-import { openProjectPage, scopeToolCount, sessionTopbarTpl, setScopedSession } from "./session-scope";
+import { checkedReplyStep, createLiveStepLine, currentStep, preStepWork, THINKING_STEP } from "./live-step";
+import { appState, botRailLayout, renderSidebarTop, syncUrlFromState } from "./shell";
+import { DEFAULT_GREETING, freshThreadRef } from "./shell-state";
+import { contextScope, contextsState, scopeCrumb } from "./contexts";
+import { openContextPage, sessionTopbarTpl } from "./session-scope";
+import { setPaneHeaderExtra } from "./pane-header-extras";
+import { membersButtonTpl, membersChangedNoteTpl } from "./members";
+import { mentionName } from "./mention-card";
+import { plainMentions } from "./mention-wire";
 import {
   addPendingSession,
   onSessionDragStart,
@@ -210,14 +228,11 @@ import {
 } from "./sessions";
 import {
   backgroundLabel,
-  clearWorking,
   conversationBackground,
   cronRowMeta,
   isAbandonedNewChat,
-  shouldStartProactiveOpener,
-  markWorking,
+  setWorking,
   chatSurfaceOf,
-  repliesAsViewer,
   watchActivityLabel,
 } from "./session-list";
 import { liveTurnOf } from "./working-dot";
@@ -232,13 +247,23 @@ import { ackKey, subagentRows, subagentSummary, visibleSubagents, type SubagentR
 import { createSwarmStrip } from "./swarm-strip.ts";
 import { newChatDraftKey, saveDraft, storedDraft } from "./drafts";
 import { ephemeralEmptyTpl, ephemeralTopbarTpl } from "./ephemeral-chat";
+import { fireAndForgetHint } from "./fire-and-forget";
 import { createForkOriginController, forkOriginView } from "./fork-origin";
-import { sessionPersonaChip } from "./personas";
+import { personaById, sessionPersonaChip } from "./personas";
+import { projectIconUrl } from "./project-icon";
 import { base64ToBytes } from "./paste-text";
-import { pageAnchor, storeTranscript } from "./transcript-cache";
+import {
+  type CachedTranscript,
+  latestSeq,
+  pageAnchor,
+  storeTranscript,
+  withEarlierItems,
+  withNewerItems,
+} from "./transcript-cache";
 import { tip } from "./tooltip";
 import { goalWorked, workSeconds, workedLabel } from "./work-duration";
 import { liveWorkDuration } from "./live-work-duration";
+import { coalesceWork, type RowShows } from "./work-rows";
 import { decorateTextCodeBlocks } from "./text-code";
 
 import { createTranscriptViewport, preserveTranscriptScroll } from "./transcript-viewport";
@@ -264,6 +289,7 @@ interface SettledRowKey {
   deliveredFiles: unknown;
   stopReason: unknown;
   errorMessage: unknown;
+  modelConnect: boolean;
   approvalDecision: unknown;
   sendFailure: unknown;
   forkable: boolean;
@@ -274,31 +300,10 @@ interface SettledRowKey {
   tpl: TemplateResult | typeof nothing;
 }
 const settledRowCache = new WeakMap<object, SettledRowKey>();
-const CHAT_CTAS = [
-  "What can I help with?",
-  "Ahoy, what are we after?",
-  "What are we charting today?",
-  "Where shall we set sail?",
-  "What's the heading, captain?",
-];
-const CTA_INDEX_KEY = "web-ui:chat-cta";
+const INLINE_PAYLOAD_CHARS = 256_000;
 
-function nextChatCta(): string {
-  let index = 0;
-  try {
-    const stored = Number(localStorage.getItem(CTA_INDEX_KEY));
-    index = (Number.isInteger(stored) ? stored + 1 : 0) % CHAT_CTAS.length;
-    localStorage.setItem(CTA_INDEX_KEY, String(index));
-  } catch {
-    void 0;
-  }
-  return CHAT_CTAS[index]!;
-}
 const connectedConnectors = new Set<string>();
 const redrawHooks = new Set<() => void>();
-let proactiveOpenerStarted = false;
-
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 export function markConnectorConnected(provider: string): void {
   if (!provider) return;
@@ -316,7 +321,10 @@ export function createChatSurface(
   const sideChats = createSideChatController(ctx);
   let pendingFork: { index: number } | null = null;
   const transcriptViewport = createTranscriptViewport({ pinPrompt: pinLatestPrompt });
-  const stopPrefsWatch = onChatPrefsChange(() => transcriptViewport.refresh());
+  const stopPrefsWatch = onChatPrefsChange(() => {
+    transcriptViewport.refresh();
+    drawActiveChat();
+  });
   let preserveConnectionScroll = isConnectionReturn();
   let connectionReturnMessageCount: number | null = null;
   const transcriptFetcher = dependencies.fetchTranscript ?? fetchTranscript;
@@ -329,13 +337,12 @@ export function createChatSurface(
     host: null as HTMLElement | null,
     threadRef: null as string | null,
     ephemeral: false,
+    fireAndForget: false,
     sessionId: null as string | null,
     scopeId: null as string | null,
     contextName: null as string | null,
     rememberedThreadRef: null as string | null,
     rememberedSessionId: null as string | null,
-    rememberedScopeId: null as string | null,
-    rememberedContextName: null as string | null,
     liveWork: null as WorkBlock | null,
     goal: null as GoalStripState | null,
     turnRuntime: null as TurnRuntime | null,
@@ -343,7 +350,9 @@ export function createChatSurface(
     normalStreamFn: null as Agent["streamFn"] | null,
     onWork: null as ((work: WorkBlock) => void) | null,
     resolvingApprovals: new Set<string>(),
+    declineApprovalsOnSend: false,
     transcriptAnchorSeq: null as number | null,
+    loadedPage: null as { sessionId: string; page: CachedTranscript } | null,
     earlierCount: 0,
     loadingEarlier: false,
     forkSession: null as CoreSession | null,
@@ -353,17 +362,25 @@ export function createChatSurface(
     pins: [] as SessionPin[],
     pinsExpanded: false,
     labelSpeakers: false,
+    groupLayout: false,
     assistantSpeakerLabel: "",
   };
 
   const inlineSteers = new Map<number, { message: AgentMessage; index: number }>();
   let continuedSpeakerRows = new Set<AgentMessage>();
+  let versions = replyVersions([]);
+  let workRows = coalesceWork([], rowShows, () => undefined, ownWork);
+  let liveRow: AgentMessage | undefined;
+  let replyDrafts = new Set<Item>();
   let slackReactions = collectReactions([], messageText);
-  const slackOutbox = new SlackOutbox();
+  const slackOutbox = new SlackOutbox(() => (chatState.host ? drawActiveChat() : readOnly.returnFailedSlackReplies()));
   const steerMessageCache = new WeakMap<WorkBlock["activity"], Array<{ seq: number; message: AgentMessage }>>();
 
-  function prepareMessageRows(messages: AgentMessage[]): void {
+  function prepareMessageRows(messages: AgentMessage[], live: AgentMessage | undefined): void {
+    liveRow = live;
     inlineSteers.clear();
+    versions = replyVersions(messages);
+    replyDrafts = new Set(messages.flatMap(draftsAboveReply).map((draft) => draft.item));
     const messageIndices = new Map(
       messages.map((message, index) => [(message as { entrySeq?: number }).entrySeq, index]),
     );
@@ -392,9 +409,12 @@ export function createChatSurface(
     slackReactions = collectReactions(isReadOnlySlackView() ? messages : [], (message) =>
       message.role === "assistant" ? assistantDisplayText(messageText(message)) : messageText(message),
     );
+    workRows = coalesceWork(messages, rowShows, (message) => speakerKey(isReadOnlySlackView(), message), ownWork);
     continuedSpeakerRows = continuedSpeakers(
       isReadOnlySlackView(),
-      messages.filter((m) => !hiddenMessage(m) && !rendersInsideWork(m) && !slackReactions.reactionRows.has(m)),
+      messages.filter(
+        (m) => !hiddenMessage(m) && !rendersInsideWork(m) && !slackReactions.reactionRows.has(m) && !absorbedRow(m),
+      ),
     );
   }
 
@@ -403,19 +423,24 @@ export function createChatSurface(
   }
 
   function updateSpeakerLabels(messages: AgentMessage[]): void {
-    const names = new Set<string>();
-    for (const m of messages) {
-      const speaker = (m as { role?: string; speaker?: string }).speaker;
-      if ((m as { role?: string }).role === "user" && typeof speaker === "string" && speaker.trim())
-        names.add(speaker.trim());
-    }
-    const viewer = appState.me?.displayName?.trim().toLowerCase();
-    chatState.labelSpeakers =
-      isSideChatSurface() ||
-      isReadOnlySlackView() ||
-      names.size > 1 ||
-      (Boolean(viewer) && [...names].some((n) => n.toLowerCase() !== viewer));
+    Object.assign(
+      chatState,
+      speakerLayout(messages, appState.me, {
+        inbox: Boolean(ctx.inbox),
+        sideChat: isSideChatSurface(),
+        slackMirror: isReadOnlySlackView(),
+        readOnly: readOnly.active(),
+      }),
+    );
     chatState.assistantSpeakerLabel = chatState.labelSpeakers ? brandName() : "";
+  }
+
+  function assistantSpeaker(message: AgentMessage): { name: string; icon: string | undefined } {
+    const name = chatState.assistantSpeakerLabel || brandName();
+    if (chatState.forkSession?.surface !== "slack") return { name, icon: undefined };
+    const persona = personaById((message as AssistantWork).personaId);
+    const personaIcon = persona?.icon && projectIconUrl(persona.icon);
+    return { name: persona?.name || name, icon: personaIcon || appState.me?.slackAppIconUrl || undefined };
   }
 
   function speakerLabelFor(message: AgentMessage): string | undefined {
@@ -425,11 +450,17 @@ export function createChatSurface(
     return isSideChatSurface() ? appState.me?.displayName || "You" : undefined;
   }
 
+  function sentByViewer(message: AgentMessage): boolean {
+    const speakerId = (message as { speakerId?: string }).speakerId;
+    return chatState.groupLayout && samePrincipal(speakerId, appState.me?.user);
+  }
+
   function speakerMember(message: AgentMessage): { principalId: string; avatarUrl?: string } | undefined {
     const speakerId = (message as { speakerId?: string }).speakerId;
     if (!speakerId) return undefined;
-    const project = contextsState.list.find((c) => c.scopeId === chatState.scopeId)?.project;
-    const member = project?.members.find((m) => m.principalId === speakerId);
+    const member = contextsState.list
+      .find((c) => c.scopeId === chatState.scopeId)
+      ?.groupMembers?.find((m) => m.principalId === speakerId);
     if (member?.avatarUrl) return member;
     return { principalId: speakerId, avatarUrl: speakerAvatar(speakerId) };
   }
@@ -441,16 +472,24 @@ export function createChatSurface(
       : nothing;
   }
 
-  function speakerLabelTpl(speaker: string | undefined, message: AgentMessage): TemplateResult | typeof nothing {
-    if (!speaker || continuedSpeakerRows.has(message)) return nothing;
+  function avatarBesideBubble(message: AgentMessage): boolean {
+    return chatState.groupLayout && fromSomeoneElse(message, appState.me?.user);
+  }
+
+  function speakerFaceTpl(speaker: string, message: AgentMessage): TemplateResult {
     const member = speakerMember(message);
+    return avatarTpl({ key: member?.principalId ?? speaker, name: speaker, avatarUrl: member?.avatarUrl });
+  }
+
+  function speakerLabelTpl(speaker: string | undefined, message: AgentMessage): TemplateResult | typeof nothing {
+    if (!speaker || continuedSpeakerRows.has(message) || sentByViewer(message)) return nothing;
     return html`<div class="speaker-label">
-      ${avatarTpl({ key: member?.principalId ?? speaker, name: speaker, avatarUrl: member?.avatarUrl })}<span
-        title=${speaker}
-        >${isSideChatSurface() || isReadOnlySlackView() ? speaker : speaker.split(/\s+/, 1)[0]!.toLowerCase()}</span
+      ${avatarBesideBubble(message) ? nothing : speakerFaceTpl(speaker, message)}<span title=${speaker} dir="auto"
+        >${speaker}</span
       >${speakerTime(message)}
     </div>`;
   }
+
   let transcriptRefreshGeneration = 0;
   let approvalsEpoch = 0;
   const forkOriginController = createForkOriginController({
@@ -461,40 +500,35 @@ export function createChatSurface(
       const items = await loadInheritedTranscript(session, [], transcriptFetcher);
       return itemsToMessages(items, transcriptModel());
     },
-    navigate: async () => {
-      const sourceId = chatState.forkSession?.forkedFrom?.sessionId;
-      if (!sourceId) return;
-      const listed = sessionsState.list.find((session) => session.id === sourceId);
-      const page = await transcriptFetcher(sourceId, { tailTurns: TAIL_TURNS });
-      const source = listed ?? page.session;
-      if (!source) throw new Error("missing source session");
-      await sessionOpener(source, Promise.resolve(page));
-    },
+    navigate: () => openListedSession(chatState.forkSession?.forkedFrom?.sessionId),
     current: () => Boolean(chatState.forkSession && chatState.sessionId === chatState.forkSession.id),
     redraw: () => {
-      if (chatState.agent) drawActiveChat();
-      else readonlyRedraw?.();
+      drawActiveChat();
     },
     setError: (error) => {
       ctx.composer.state.error = error;
     },
   });
 
+  async function openListedSession(sourceId: string | undefined): Promise<void> {
+    if (!sourceId) return;
+    const listed = sessionsState.list.find((session) => session.id === sourceId);
+    const page = await transcriptFetcher(sourceId, { tailTurns: TAIL_TURNS });
+    const source = listed ?? page.session;
+    if (!source) throw new Error("missing session");
+    await sessionOpener(source, Promise.resolve(page));
+  }
+
   async function openSessionById(sourceId: string): Promise<void> {
     try {
-      const listed = sessionsState.list.find((session) => session.id === sourceId);
-      const page = await transcriptFetcher(sourceId, { tailTurns: TAIL_TURNS });
-      const source = listed ?? page.session;
-      if (!source) throw new Error("missing session");
-      await sessionOpener(source, Promise.resolve(page));
-    } catch {
+      await openListedSession(sourceId);
+    } catch (error) {
+      reportHandledError("web:open_session", error);
       ctx.composer.state.error = "Couldn't open that session.";
-      redrawTranscript();
+      drawActiveChat();
     }
   }
 
-  let ctaThreadRef: string | null | undefined;
-  let ctaText = CHAT_CTAS[0]!;
   let workTicker: ReturnType<typeof setInterval> | null = null;
   let liveWorkExpanded = false;
   let liveFoldOpened = false;
@@ -511,18 +545,15 @@ export function createChatSurface(
     addPendingSession(chatState.threadRef, chatState.scopeId, chatState.contextName);
   }
 
-  let readonlyApprove: ((decision: ApprovalDecision) => Promise<void>) | null = null;
-  let readOnlyView: { id: string; threadRef: string; session: CoreSession; anchorSeq: number | null } | null = null;
-  let followReadOnlySend = false;
-
   function teardownActiveChat(): void {
     cleanupEphemeral();
     chatState.ephemeral = false;
+    chatState.fireAndForget = false;
     sideChats.dispose();
     transcriptViewport.dispose();
     transcriptRefreshGeneration++;
-    readOnlyView = null;
-    readonlyApprove = null;
+    readOnly.returnFailedSlackReplies();
+    readOnly.clear();
     preserveOutgoingWorkingDot(null);
     detachActiveChat();
     chatState.agent = null;
@@ -536,7 +567,11 @@ export function createChatSurface(
     chatState.normalStreamFn = null;
     chatState.onWork = null;
     chatState.resolvingApprovals.clear();
+    subagentUi.approvals = [];
+    subagentUi.approvalsFor = null;
+    subagentUi.approvalsSeen = "";
     chatState.transcriptAnchorSeq = null;
+    chatState.loadedPage = null;
     chatState.earlierCount = 0;
     chatState.loadingEarlier = false;
   }
@@ -544,11 +579,8 @@ export function createChatSurface(
   function resetChatState(): void {
     dropAbandonedNewChat(null);
     teardownActiveChat();
-    proactiveOpenerStarted = false;
     chatState.rememberedThreadRef = null;
     chatState.rememberedSessionId = null;
-    chatState.rememberedScopeId = null;
-    chatState.rememberedContextName = null;
     connectedConnectors.clear();
   }
 
@@ -559,9 +591,9 @@ export function createChatSurface(
   }
 
   function newTemporaryChat(): string {
-    appState.currentView = "chats";
+    if (ctx.ownsUrl) appState.currentView = "chats";
     renderSidebarTop();
-    const threadRef = `web:${appState.me?.user ?? "anon"}:${crypto.randomUUID()}`;
+    const threadRef = freshThreadRef();
     ctx.composer.resetComposer();
     forkOriginController.reset();
     mountContinuable(threadRef, null, null, [], null, undefined, [], true);
@@ -570,11 +602,8 @@ export function createChatSurface(
     return threadRef;
   }
 
-  function newChat(
-    context?: { scopeId: string; name: string | null },
-    threadRef = `web:${appState.me?.user ?? "anon"}:${crypto.randomUUID()}`,
-  ): string {
-    appState.currentView = "chats";
+  function newChat(context?: { scopeId: string; name: string | null }, threadRef = freshThreadRef()): string {
+    if (ctx.ownsUrl) appState.currentView = "chats";
     renderSidebarTop();
     const user = appState.me?.user ?? "anon";
     const carried = storedDraft(newChatDraftKey(user));
@@ -587,6 +616,12 @@ export function createChatSurface(
     return threadRef;
   }
 
+  function armFireAndForget(): void {
+    if (!ctx.composer.canFireAndForget()) return;
+    chatState.fireAndForget = true;
+    drawActiveChat();
+  }
+
   function dropAbandonedNewChat(nextThreadRef: string | null): void {
     const ref = chatState.threadRef;
     if (
@@ -595,7 +630,7 @@ export function createChatSurface(
         nextThreadRef,
         sessionId: chatState.sessionId,
         pendingSend: chatState.pendingSend,
-        hasHumanMessage: (chatState.agent?.state.messages ?? []).some((m) => !(m as { opener?: boolean }).opener),
+        hasHumanMessage: Boolean(chatState.agent?.state.messages.length),
         draft: ctx.composer.state.draft || storedDraft(ref ?? ""),
         attachments: ctx.composer.state.attachments.length,
       })
@@ -606,7 +641,7 @@ export function createChatSurface(
   function preserveOutgoingWorkingDot(nextThreadRef: string | null): void {
     const live = liveTurnOf(chatState);
     if (!live || live === nextThreadRef) return;
-    sessionsState.list = markWorking(sessionsState.list, live);
+    sessionsState.list = setWorking(sessionsState.list, live, true);
   }
 
   function detachActiveChat(): void {
@@ -614,6 +649,54 @@ export function createChatSurface(
     if (!chatState.agent) return;
     detachedAgents.add(chatState.agent);
     chatState.agent.abort();
+  }
+
+  function bindAgentLifecycle(
+    agent: Agent,
+    threadRef: string,
+    normalStreamFn: Agent["streamFn"],
+    onWork: (work: WorkBlock) => void,
+    hooks: {
+      onEvent?: (e: { type: string }) => void;
+      isWorking?: () => boolean;
+      beforeRefresh?: () => void;
+      afterRefresh?: (wasUnsaved: boolean) => void;
+    } = {},
+  ): void {
+    let listedWorking = false;
+    agent.subscribe((e) => {
+      hooks.onEvent?.(e);
+      scheduleStreamDraw(agent);
+      if (e.type === "agent_end" && !detachedAgents.has(agent))
+        sessionsState.list = setWorking(sessionsState.list, threadRef, false);
+      const working = hooks.isWorking ? hooks.isWorking() : agent.state.isStreaming;
+      if (working !== listedWorking || e.type === "agent_end") {
+        listedWorking = working;
+        renderList();
+      }
+      if (e.type !== "agent_end") return;
+      void agent
+        .waitForIdle()
+        .then(async () => {
+          if (agent === chatState.agent) clearLiveWork();
+          const wasUnsaved = agent === chatState.agent && chatState.sessionId === null;
+          try {
+            await refreshSessions({ silent: true });
+          } catch (error) {
+            reportHandledError("web:sessions_refresh", error);
+          }
+          if (!detachedAgents.has(agent)) {
+            sessionsState.list = setWorking(sessionsState.list, threadRef, false);
+            renderList();
+          }
+          if (agent !== chatState.agent) return;
+          hooks.beforeRefresh?.();
+          await refreshTranscriptFromItems(agent);
+          hooks.afterRefresh?.(wasUnsaved);
+          void followNextQueuedRun(agent, threadRef, normalStreamFn, onWork);
+        })
+        .catch((error: unknown) => reportHandledError("web:agent_idle", error));
+    });
   }
 
   function mountContinuable(
@@ -629,14 +712,14 @@ export function createChatSurface(
     const container = ctx.claimContainer();
     if (!container) return;
     if (chatState.ephemeral && chatState.threadRef !== threadRef) cleanupEphemeral();
-    readOnlyView = null;
-    readonlyApprove = null;
+    readOnly.clear();
     preserveOutgoingWorkingDot(threadRef);
     dropAbandonedNewChat(threadRef);
     detachActiveChat();
     ctx.composer.resetComposer();
     forkOriginController.reset();
     chatState.ephemeral = ephemeral;
+    chatState.fireAndForget = false;
     chatState.threadRef = threadRef;
     chatState.sessionId = sessionId;
     chatState.scopeId = scopeId;
@@ -647,11 +730,10 @@ export function createChatSurface(
     chatState.inheritedLoaded = !session?.forkedFrom;
     chatState.rememberedThreadRef = ephemeral ? null : threadRef;
     chatState.rememberedSessionId = ephemeral ? null : sessionId;
-    chatState.rememberedScopeId = ephemeral ? null : scopeId;
-    chatState.rememberedContextName = ephemeral ? null : contextName;
     ctx.composer.state.draft = ephemeral ? "" : storedDraft(threadRef);
     syncLocation();
     chatState.transcriptAnchorSeq = null;
+    chatState.loadedPage = null;
     chatState.earlierCount = 0;
     chatState.loadingEarlier = false;
     chatState.pins = [];
@@ -672,6 +754,7 @@ export function createChatSurface(
       },
       convertToLlm: () => [],
     });
+    transcriptViewport.open(messages);
     chatState.agent = agent;
     clearLiveWork();
     resetBackgroundPanel();
@@ -689,108 +772,40 @@ export function createChatSurface(
     chatState.onWork = onWork;
     void ctx.composer.refreshRuntimeSelection(scopeId, agent);
 
-    let listedWorking = false;
     let titlePollStarted = false;
-    agent.subscribe((e) => {
-      if (!titlePollStarted && agent.state.isStreaming) {
-        titlePollStarted = true;
-        const row = sessionsState.list.find((r) => r.threadRef === threadRef);
-        if (!row?.title?.trim()) void settleNewSessionTitle(agent, threadRef);
-      }
-      scheduleStreamDraw(agent);
-      if (agent === chatState.agent && (agent.state.isStreaming || e.type === "agent_end"))
-        chatState.pendingSend = null;
-      if (e.type === "agent_end" && !detachedAgents.has(agent))
-        sessionsState.list = clearWorking(sessionsState.list, threadRef);
-      const working = agent.state.isStreaming || chatState.pendingSend !== null;
-      if (working !== listedWorking || e.type === "agent_end") {
-        listedWorking = working;
-        renderList();
-      }
-      if (e.type !== "agent_end") return;
-      void agent.waitForIdle().then(async () => {
-        if (agent === chatState.agent) clearLiveWork();
-        const wasUnsaved = agent === chatState.agent && chatState.sessionId === null;
-        try {
-          await refreshSessions({ silent: true });
-        } catch {
-          void 0;
+    bindAgentLifecycle(agent, threadRef, normalStreamFn, onWork, {
+      onEvent: (e) => {
+        if (!titlePollStarted && agent.state.isStreaming) {
+          titlePollStarted = true;
+          const row = sessionsState.list.find((r) => r.threadRef === threadRef);
+          if (!row?.title?.trim()) void settleNewSessionTitle(agent, threadRef);
         }
-        if (!detachedAgents.has(agent)) {
-          sessionsState.list = clearWorking(sessionsState.list, threadRef);
-          renderList();
-        }
-        if (agent !== chatState.agent) return;
-        adoptActiveSessionFromList(agent);
-        await refreshTranscriptFromItems(agent);
+        if (agent === chatState.agent && (agent.state.isStreaming || e.type === "agent_end"))
+          chatState.pendingSend = null;
+      },
+      isWorking: () => agent.state.isStreaming || chatState.pendingSend !== null,
+      beforeRefresh: () => adoptActiveSessionFromList(agent),
+      afterRefresh: (wasUnsaved) => {
         void ctx.composer.refreshRuntimeSelection(scopeId, agent, true);
-        void followNextQueuedRun(agent, threadRef, normalStreamFn, onWork);
         if (wasUnsaved && chatState.sessionId) void settleNewSessionTitle(agent, threadRef);
-      });
+      },
     });
 
     container.replaceChildren(chatState.host);
-    const opening = startProactiveOpenerIfNew(agent, threadRef, normalStreamFn, onWork, sessionId, scopeId, messages);
-    const runningSince = !opening && session?.working ? session.workingSince : undefined;
-    if (runningSince !== undefined) void resumeTrackedRun(agent, threadRef, normalStreamFn, onWork, runningSince);
+    const runningSince = session?.working ? session.workingSince : undefined;
+    if (runningSince !== undefined)
+      void resumeTrackedRun(agent, threadRef, normalStreamFn, onWork, runningSince, session?.workingRun);
     drawActiveChat(agent, { forceScroll: true });
     const me = appState.me;
-    if (!sessionId && me && (scopeId === null || scopeId === `personal:${me.user}`)) {
+    if (!sessionId && me && (scopeId === null || scopeId === me.personalScope)) {
       void loadGeneratedActivities(me, () => {
         if (appState.me === me && chatState.agent === agent && !chatState.sessionId) drawActiveChat(agent);
       });
     }
     ctx.composer.focusComposerEnd();
     ctx.ensureDeliveryStream();
-    if (!opening && runningSince === undefined) void resumeTrackedRun(agent, threadRef, normalStreamFn, onWork);
+    if (runningSince === undefined) void resumeTrackedRun(agent, threadRef, normalStreamFn, onWork);
     consumeBackgroundPanelRequest();
-  }
-
-  function startProactiveOpenerIfNew(
-    agent: Agent,
-    threadRef: string,
-    normalStreamFn: Agent["streamFn"],
-    onWork: (work: WorkBlock) => void,
-    sessionId: string | null,
-    scopeId: string | null,
-    messages: ReturnType<typeof itemsToMessages>,
-  ): boolean {
-    if (ctx.inbox || hasWelcomeScreen(appState.me) || appEditSlug(threadRef, appState.me?.user)) return false;
-    if (
-      !shouldStartProactiveOpener({
-        started: proactiveOpenerStarted,
-        sessionId,
-        scopeId,
-        messageCount: messages.length,
-        loaded: sessionsState.loaded,
-        sessions: sessionsState.list,
-      })
-    )
-      return false;
-    proactiveOpenerStarted = true;
-    agent.state.messages = [{ role: "user", content: "", opener: true } as unknown as AgentMessage];
-    agent.streamFn = makeOpenerStreamFn(threadRef, agent, currentTurnOptions, onWork, runSlot);
-    void (async () => {
-      try {
-        await agent.continue();
-      } catch (err) {
-        if (agent === chatState.agent) ctx.composer.state.error = errMessage(err, "Could not start the conversation.");
-      } finally {
-        if (agent === chatState.agent) {
-          agent.streamFn = normalStreamFn;
-          const last = agent.state.messages[agent.state.messages.length - 1] as AssistantMessage | undefined;
-          if (
-            last?.role === "assistant" &&
-            (last.stopReason === "error" || last.stopReason === "aborted") &&
-            !messageText(last).trim()
-          ) {
-            agent.state.messages = [];
-          }
-          drawActiveChat(agent);
-        }
-      }
-    })();
-    return true;
   }
 
   function currentTurnOptions(): TurnOptions {
@@ -800,6 +815,7 @@ export function createChatSurface(
       scopeId: chatState.scopeId,
       channelName: chatState.contextName,
       ...(chatState.ephemeral ? { ephemeral: true } : {}),
+      ...(chatState.declineApprovalsOnSend ? { declinePendingApprovals: true } : {}),
     };
     if (ctx.composer.followsDefault()) return target;
     return {
@@ -826,7 +842,7 @@ export function createChatSurface(
             expanded: chatState.inheritedExpanded,
             icon: icon(GitFork, 14),
             navigate: () => void forkOriginController.navigate(),
-            toggle: () => void forkOriginController.toggle().catch(() => {}),
+            toggle: () => void forkOriginController.toggle(),
           }
         : null,
     );
@@ -834,17 +850,6 @@ export function createChatSurface(
 
   function onDelivery(threadRef: string): void {
     sideChats.onDelivery(threadRef);
-    const ro = readOnlyView;
-    if (ro && threadRef === ro.threadRef) {
-      void fetchTranscript(ro.id, ro.anchorSeq !== null ? { sinceSeq: ro.anchorSeq } : { tailTurns: TAIL_TURNS })
-        .then((page) => {
-          if (readOnlyView?.id !== ro.id) return;
-          storeTranscript(ro.id, page);
-          mountReadOnlyPage(ro.session, page);
-        })
-        .catch((error: unknown) => reportHandledError("web:transcript_refresh", error));
-      return;
-    }
     const agent = chatState.agent;
     if (!agent || threadRef !== chatState.threadRef || agent.state.isStreaming) return;
     void refreshTranscriptFromItems(agent);
@@ -880,7 +885,6 @@ export function createChatSurface(
 
   function catchUp(): void {
     sideChats.catchUp();
-    if (readOnlyView) return onDelivery(readOnlyView.threadRef);
     const { agent, threadRef, normalStreamFn, onWork } = chatState;
     if (!agent || agent.state.isStreaming || !threadRef || catchingUp) return;
     catchingUp = true;
@@ -904,14 +908,21 @@ export function createChatSurface(
   }
 
   const stopAvatarWatch = onSpeakerAvatars(() => {
-    if (chatState.agent) drawActiveChat();
-    else readonlyRedraw?.();
+    drawActiveChat();
   });
-  const onPageHide = () => cleanupEphemeral(true);
+  const onPageHide = (): void => {
+    cleanupEphemeral(true);
+    readOnly.returnFailedSlackReplies();
+  };
   window.addEventListener("pagehide", onPageHide);
+  const holdUpdateWhileSlackSends = (event: Event): void => {
+    if (slackOutbox.sending()) event.preventDefault();
+  };
+  window.addEventListener("qm:prepare-update", holdUpdateWhileSlackSends);
 
   function dispose(): void {
     window.removeEventListener("pagehide", onPageHide);
+    window.removeEventListener("qm:prepare-update", holdUpdateWhileSlackSends);
     syncSubagentRowsRefresh(null);
     redrawHooks.delete(redrawForConnector);
     stopAvatarWatch();
@@ -919,13 +930,18 @@ export function createChatSurface(
     teardownActiveChat();
   }
 
-  async function approveDuringRun(agent: Agent, decision: ApprovalDecision): Promise<void> {
-    if (chatState.resolvingApprovals.has(decision.requestId)) return;
+  async function decideInPlace(
+    agent: Agent,
+    decision: ApprovalAnswer,
+    landed?: (submitted: ApprovalSubmission) => void,
+  ): Promise<ApprovalSubmission | undefined> {
+    if (chatState.resolvingApprovals.has(decision.requestId)) return undefined;
     chatState.resolvingApprovals.add(decision.requestId);
-    ctx.composer.state.error = "";
     drawActiveChat(agent);
     try {
-      await resolveApproval(decision);
+      const submitted = await resolveApproval(decision);
+      if (agent === chatState.agent) landed?.(submitted);
+      return submitted;
     } catch (err) {
       if (agent === chatState.agent) ctx.composer.state.error = errMessage(err, "Could not send the approval.");
     } finally {
@@ -934,41 +950,55 @@ export function createChatSurface(
         drawActiveChat(agent);
       }
     }
+    return undefined;
   }
 
-  async function approveCommand(agent: Agent, decision: ApprovalDecision): Promise<void> {
+  async function approveCommand(agent: Agent, decision: ApprovalAnswer): Promise<void> {
     if (agent !== chatState.agent || !chatState.threadRef) return;
     if (agent.state.isStreaming) {
       if (activePendingApprovals().some((approval) => approval.requestId === decision.requestId))
-        await approveDuringRun(agent, decision);
+        await decideInPlace(agent, decision);
       return;
     }
     if (chatState.resolvingApprovals.size > 0) return;
-    chatState.resolvingApprovals.add(decision.requestId);
+    const ids = [decision.requestId, ...(decision.also ?? [])];
+    for (const id of ids) chatState.resolvingApprovals.add(id);
     approvalsEpoch++;
     let resolving = true;
     const releaseSubmission = (): void => {
       if (!resolving) return;
       resolving = false;
-      if (agent === chatState.agent) chatState.resolvingApprovals.delete(decision.requestId);
+      if (agent === chatState.agent) for (const id of ids) chatState.resolvingApprovals.delete(id);
     };
-    ctx.composer.state.error = "";
     drawActiveChat(agent);
+    let unhide: (() => void) | undefined;
     try {
       const threadRef = chatState.threadRef;
-      const runId = await resolveApproval(decision);
-      if (!runId && agent === chatState.agent) ctx.composer.state.error = APPROVAL_GONE_MESSAGE;
-      if (runId && chatState.normalStreamFn && chatState.onWork)
-        await resumeRun(agent, threadRef, chatState.normalStreamFn, chatState.onWork, runId, undefined, () => {
-          releaseSubmission();
-          drawActiveChat(agent);
-        });
+      const submitted = await resolveApproval(decision);
+      if (submitted.status === "resumed") unhide = hideDecidedApprovals(ids);
+      drawActiveChat(agent);
+      if (submitted.status === "gone" && agent === chatState.agent) ctx.composer.state.error = APPROVAL_GONE_MESSAGE;
+      if (submitted.status === "resumed" && chatState.normalStreamFn && chatState.onWork)
+        await resumeRun(
+          agent,
+          threadRef,
+          chatState.normalStreamFn,
+          chatState.onWork,
+          submitted.runId,
+          undefined,
+          () => {
+            releaseSubmission();
+            drawActiveChat(agent);
+            unhide?.();
+          },
+        );
     } catch (err) {
       if (agent === chatState.agent) {
         ctx.composer.state.error = errMessage(err, "Could not send the approval.");
         drawActiveChat(agent);
       }
     } finally {
+      unhide?.();
       releaseSubmission();
       if (agent === chatState.agent) {
         clearLiveWork();
@@ -988,10 +1018,18 @@ export function createChatSurface(
     }
   }
 
-  function resolveCommandApproval(decision: ApprovalDecision): void {
+  async function resolveCommandApproval(decision: ApprovalAnswer): Promise<void> {
     const agent = chatState.agent;
-    if (agent) void approveCommand(agent, decision);
-    else if (readonlyApprove) void readonlyApprove(decision);
+    if (agent && subagentUi.approvals.some((a) => a.requestId === decision.requestId))
+      return resolveSubagentApproval(agent, decision);
+    const ro = readOnly.approve(decision);
+    if (ro) await ro;
+    else if (agent) await approveCommand(agent, decision);
+  }
+
+  function decidedTogether(a: PendingApproval): boolean {
+    if (readOnly.session() || chatState.agent?.state.isStreaming) return false;
+    return !!a.executesOnApprove && a.sessionId === chatState.sessionId;
   }
 
   function activePendingApprovals(): PendingApproval[] {
@@ -1006,7 +1044,29 @@ export function createChatSurface(
         if (!chatState.resolvingApprovals.has(approval.requestId)) byId.set(approval.requestId, approval);
       }
     }
+    for (const approval of delegatedApprovals()) byId.set(approval.requestId, approval);
     return unresolvedApprovals([...byId.values()]);
+  }
+
+  function delegatedApprovals(): PendingApproval[] {
+    if (subagentUi.approvalsFor !== chatState.sessionId) return [];
+    return subagentUi.approvals.filter((a) => !chatState.resolvingApprovals.has(a.requestId));
+  }
+
+  async function loadApprovals(
+    sessionId: string,
+    opened?: Promise<{ approvals: PendingApproval[] } | null>,
+  ): Promise<PendingApproval[] | null> {
+    const read = opened ? 0 : ++subagentUi.approvalsRead;
+    const r = await (opened ?? fetchSessionApprovals(sessionId));
+    if (!r) return null;
+    const newest = opened ? subagentUi.approvalsFor !== sessionId : read > subagentUi.approvalsShown;
+    if (sessionId === chatState.sessionId && newest) {
+      subagentUi.approvals = r.approvals.filter((approval) => approval.subagent);
+      subagentUi.approvalsFor = sessionId;
+      subagentUi.approvalsShown = Math.max(read, subagentUi.approvalsShown);
+    }
+    return r.approvals.filter((approval) => !approval.subagent);
   }
 
   async function syncPendingApprovals(
@@ -1017,11 +1077,11 @@ export function createChatSurface(
   ): Promise<boolean> {
     const id = chatState.sessionId;
     if (!id || agent !== chatState.agent) return false;
-    const r = await (pending ?? fetchSessionApprovals(id));
-    if (!r || id !== chatState.sessionId || agent !== chatState.agent || !isCurrent()) return false;
+    const own = await loadApprovals(id, pending);
+    if (!own || id !== chatState.sessionId || agent !== chatState.agent || !isCurrent()) return false;
     const target = messages ?? agent.state.messages;
     for (const message of target) delete (message as AssistantWork).work?.pendingApprovals;
-    attachPendingApprovals(target, r.approvals ?? [], transcriptModel());
+    attachPendingApprovals(target, own, transcriptModel());
     if (target === agent.state.messages) approvalsEpoch++;
     return true;
   }
@@ -1070,19 +1130,31 @@ export function createChatSurface(
 
   function commitTranscriptPage(agent: Agent, page: TranscriptPage, messages: AgentMessage[]): void {
     const fork = chatState.forkSession ?? {};
-    chatState.pins = page.pins ?? [];
-    chatState.goal = page.goal ?? null;
-    if (page.runtime) chatState.turnRuntime = page.runtime;
+    setTranscriptMetadata(page, chatState.turnRuntime);
     const refreshedInherited = inheritedRefreshItems(fork, page.items, chatState.inheritedLoaded);
     if (refreshedInherited) chatState.inheritedMessages = itemsToMessages(refreshedInherited, transcriptModel());
     agent.state.messages = messages;
     approvalsEpoch++;
     chatState.earlierCount = currentEarlierCount(fork, page.earlierItems ?? 0);
     chatState.transcriptAnchorSeq = pageAnchor(page);
+    chatState.loadedPage = chatState.sessionId ? { sessionId: chatState.sessionId, page } : null;
+  }
+
+  function transcriptGuard(sessionId: string, agent: Agent): () => boolean {
+    const generation = ++transcriptRefreshGeneration;
+    const original = agent.state.messages;
+    const last = original.at(-1);
+    return () =>
+      generation === transcriptRefreshGeneration &&
+      sessionId === chatState.sessionId &&
+      agent === chatState.agent &&
+      !agent.state.isStreaming &&
+      agent.state.messages === original &&
+      original.at(-1) === last;
   }
 
   function transcriptAnchor(): number | null {
-    return readOnlyView ? readOnlyView.anchorSeq : chatState.transcriptAnchorSeq;
+    return chatState.transcriptAnchorSeq;
   }
 
   function applyTranscript(
@@ -1093,20 +1165,9 @@ export function createChatSurface(
   ): Promise<void> {
     if (chatState.sessionId !== s.id || chatState.loadingEarlier || transcriptAnchor() !== mountedAnchor)
       return Promise.resolve();
-    if (readOnlyView?.id === s.id) {
-      mountReadOnlyPage(s, page);
-      return Promise.resolve();
-    }
     const agent = chatState.agent;
     if (!agent || agent.state.isStreaming) return Promise.resolve();
-    const generation = ++transcriptRefreshGeneration;
-    const original = agent.state.messages;
-    const isCurrent = (): boolean =>
-      generation === transcriptRefreshGeneration &&
-      s.id === chatState.sessionId &&
-      agent === chatState.agent &&
-      !agent.state.isStreaming &&
-      agent.state.messages === original;
+    const isCurrent = transcriptGuard(s.id, agent);
     const refresh = (async () => {
       const messages = pageMessages(page);
       if (approvals) {
@@ -1123,16 +1184,9 @@ export function createChatSurface(
   async function replaceTranscriptFromItems(agent: Agent): Promise<void> {
     const sessionId = chatState.sessionId;
     if (!sessionId || agent !== chatState.agent || agent.state.isStreaming) return drawActiveChat(agent);
-    const generation = ++transcriptRefreshGeneration;
     const originalMessages = agent.state.messages;
     const last = originalMessages.at(-1) as AssistantWork | undefined;
-    const isCurrent = (): boolean =>
-      generation === transcriptRefreshGeneration &&
-      sessionId === chatState.sessionId &&
-      agent === chatState.agent &&
-      !agent.state.isStreaming &&
-      agent.state.messages === originalMessages &&
-      agent.state.messages.at(-1) === last;
+    const isCurrent = transcriptGuard(sessionId, agent);
     if (last?.stopReason === "error" && !last.interruptedRunId) return drawActiveChat(agent);
     try {
       if (last?.stopReason === "error" && last.interruptedRunId) {
@@ -1148,7 +1202,12 @@ export function createChatSurface(
           return drawActiveChat(agent);
       }
       const anchor = chatState.transcriptAnchorSeq;
-      const page = await transcriptFetcher(sessionId, anchor !== null ? { sinceSeq: anchor } : undefined);
+      const loaded = chatState.loadedPage?.sessionId === sessionId ? chatState.loadedPage.page : null;
+      const latest = loaded && !loaded.hasEarlier ? latestSeq(loaded) : null;
+      const page =
+        loaded && latest !== null
+          ? withNewerItems(loaded, await transcriptFetcher(sessionId, { sinceSeq: latest + 1 }))
+          : await transcriptFetcher(sessionId, anchor !== null ? { sinceSeq: anchor } : undefined);
       if (!isCurrent()) return;
       if (last?.stopReason === "error" && !hasRecordedRunReply(page.items, last.interruptedRunId!))
         return drawActiveChat(agent);
@@ -1171,10 +1230,13 @@ export function createChatSurface(
   }
 
   function observeLiveWork(agent: Agent): (work: WorkBlock) => void {
-    const tellEmbedder = tellEmbedderOfFinishedTools();
+    const toolsFinished = afterFinishedTools(() => {
+      tellEmbedder({ type: "qm:app-check" });
+      ctx.onToolFinished?.();
+    });
     return (work: WorkBlock) => {
       if (agent !== chatState.agent) return;
-      tellEmbedder(work);
+      toolsFinished(work);
       appendConsumedSteers(agent.state.messages, work);
       if (work.runtime && switchedDefault(work.runtime) && work.runtime.modelId !== chatState.turnRuntime?.modelId)
         void ctx.composer.followScopeDefault(agent);
@@ -1225,6 +1287,7 @@ export function createChatSurface(
     normalStreamFn: Agent["streamFn"],
     onWork: (work: WorkBlock) => void,
     runningSince?: number,
+    workingRun?: string,
   ): Promise<boolean> {
     const lookup = activeRunForThread(threadRef).then(
       (activeRun) => {
@@ -1240,7 +1303,17 @@ export function createChatSurface(
       },
     );
     if (runningSince !== undefined)
-      return resumeRun(agent, threadRef, normalStreamFn, onWork, lookup, undefined, undefined, runningSince);
+      return resumeRun(
+        agent,
+        threadRef,
+        normalStreamFn,
+        onWork,
+        lookup,
+        undefined,
+        undefined,
+        runningSince,
+        workingRun,
+      );
     const located = await lookup;
     return located ? resumeRun(agent, threadRef, normalStreamFn, onWork, located.runId, located.run) : false;
   }
@@ -1254,10 +1327,11 @@ export function createChatSurface(
     initialRun?: RunPoll,
     onStarted?: () => void,
     runningSince?: number,
+    workingRun?: string,
   ): Promise<boolean> {
     if (
       agent !== chatState.agent ||
-      (ctx.inbox ? !ctx.visible() : appState.currentView !== "chats") ||
+      (ctx.outsideChats ? !ctx.visible() : appState.currentView !== "chats") ||
       agent.state.isStreaming
     )
       return false;
@@ -1267,7 +1341,11 @@ export function createChatSurface(
       if (!initialRun) initialRun = await api<RunPoll>(`/api/runs/${encodeURIComponent(target)}`);
       if (agent !== chatState.agent || agent.state.isStreaming) return false;
     }
-    const { messages: msgs, popped } = continuableMessages(agent.state.messages, initialRun?.input);
+    const { messages: msgs, popped } = continuableMessages(
+      agent.state.messages,
+      initialRun?.input,
+      typeof target === "string" ? target : workingRun,
+    );
     agent.state.messages = msgs;
     const seedText = popped
       .map((m) => messageText(m).trim())
@@ -1278,7 +1356,11 @@ export function createChatSurface(
         ? target
         : target.then((located) => {
             if (located && agent === chatState.agent)
-              agent.state.messages = continuableMessages(agent.state.messages, located.run.input).messages;
+              agent.state.messages = continuableMessages(
+                agent.state.messages,
+                located.run.input,
+                located.runId,
+              ).messages;
             return located;
           });
     const seed =
@@ -1310,8 +1392,6 @@ export function createChatSurface(
     chatState.scopeId = match.scopeId;
     if (match.channelName) chatState.contextName = match.channelName;
     chatState.rememberedSessionId = match.id;
-    chatState.rememberedScopeId = match.scopeId;
-    chatState.rememberedContextName = chatState.contextName;
     syncLocation();
   }
 
@@ -1334,11 +1414,7 @@ export function createChatSurface(
     for (const delay of [1200, 1800, 2400, 3600, 4800, 6400, 8000, 8000]) {
       await sleep(delay);
       if (agent !== chatState.agent || chatState.threadRef !== threadRef) return;
-      try {
-        await refreshSessions({ silent: true });
-      } catch {
-        void 0;
-      }
+      await refreshSessions({ silent: true });
       if (titled()) return;
     }
   }
@@ -1360,6 +1436,21 @@ export function createChatSurface(
     return () => container.contains(host);
   }
 
+  function mountMeeting(s: CoreSession, draw: (host: HTMLElement, inPane: boolean) => void): void {
+    const container = ctx.claimContainer();
+    if (!container) return;
+    dropAbandonedNewChat(s.threadRef);
+    teardownActiveChat();
+    ctx.composer.resetComposer();
+    chatState.sessionId = s.id;
+    chatState.scopeId = s.scopeId;
+    syncLocation();
+    const host = document.createElement("div");
+    host.className = "meeting-host";
+    container.replaceChildren(host);
+    draw(host, Boolean(ctx.pane));
+  }
+
   function mountLoadError(retry: () => void): void {
     const container = ctx.container();
     if (!container) return;
@@ -1373,6 +1464,19 @@ export function createChatSurface(
     container.replaceChildren(host);
   }
 
+  const readOnly = createReadOnlySession({
+    slackOutbox,
+    inPane: () => Boolean(ctx.pane),
+    resolvingApprovals: chatState.resolvingApprovals,
+    loadApprovals,
+    onRedraw: () => drawActiveChat(),
+    onDelivery,
+    onScrollToBottom: scrollToBottom,
+    onError: (message) => {
+      ctx.composer.state.error = message;
+    },
+  });
+
   function mountReadOnly(
     s: CoreSession,
     messages: ReturnType<typeof itemsToMessages>,
@@ -1382,19 +1486,21 @@ export function createChatSurface(
   ): void {
     const container = ctx.claimContainer();
     if (!container) return;
+    const sameSession = readOnly.session()?.id === s.id;
     preserveOutgoingWorkingDot(s.threadRef);
     dropAbandonedNewChat(s.threadRef);
     detachActiveChat();
-    chatState.agent = null;
     clearLiveWork();
     chatState.host = null;
     ctx.composer.resetComposer();
-    const sameSession = chatState.sessionId === s.id && chatState.threadRef === null;
     if (!sameSession) forkOriginController.reset();
-    chatState.threadRef = null;
+    chatState.threadRef = s.threadRef;
     chatState.sessionId = s.id;
     chatState.scopeId = s.scopeId;
     chatState.forkSession = s;
+    chatState.transcriptAnchorSeq = anchorSeq;
+    chatState.earlierCount = earlierCount;
+    chatState.loadingEarlier = false;
     if (!(sameSession && chatState.inheritedLoaded)) {
       chatState.inheritedMessages = inheritedMessages;
       chatState.inheritedLoaded = !s.forkedFrom;
@@ -1406,166 +1512,37 @@ export function createChatSurface(
       chatState.turnRuntime = null;
     }
     syncLocation();
-
     resetBackgroundPanel();
+    const agent = new Agent({
+      initialState: { systemPrompt: "", model: transcriptModel(), messages, tools: [] },
+      convertToLlm: () => [],
+    });
+    if (!sameSession) transcriptViewport.open(messages);
+    chatState.agent = agent;
+    chatState.resolvingApprovals.clear();
+    openThinking.clear();
+    const onWork = observeLiveWork(agent);
+    const normalStreamFn = makeCoreStreamFn(s.threadRef, agent, currentTurnOptions, onWork, runSlot);
+    agent.streamFn = normalStreamFn;
+    chatState.normalStreamFn = normalStreamFn;
+    chatState.onWork = onWork;
     const priorHost = sameSession ? container.querySelector<HTMLElement>(":scope > .readonly-chat") : null;
     const restoreScroll = priorHost ? preserveTranscriptScroll(priorHost) : null;
     const host = priorHost ?? document.createElement("div");
     host.className = `custom-chat readonly-chat ${s.surface === "slack" ? "slack-thread-chat" : ""}`;
-    const chatSurface = chatSurfaceOf(s);
-    const priorReply = sameSession ? container.querySelector<SlackReply>("qm-slack-reply") : null;
-    const slackReply = repliesAsViewer(s)
-      ? (priorReply ?? (document.createElement("qm-slack-reply") as SlackReply))
-      : null;
-    if (slackReply) {
-      slackReply.sessionId = s.id;
-      slackReply.user = appState.me?.user ?? "";
-      if (!priorReply) {
-        slackOutbox.listen(slackReply, {
-          queued: () => {
-            readonlyRedraw?.();
-            scrollToBottom();
-          },
-          sent: () => {
-            followReadOnlySend = true;
-            onDelivery(s.threadRef);
-          },
-          dropped: () => readonlyRedraw?.(),
-        });
-      }
-    }
-    slackOutbox.confirm(s.id, messages);
-    let approvals: PendingApproval[] = [];
-    const draw = () => {
-      approvals = unresolvedApprovals(approvals);
-      const shownMessages = [
-        ...(chatState.inheritedExpanded ? chatState.inheritedMessages : []),
-        ...messages,
-        ...slackOutbox.pending(s.id),
-      ];
-      prepareMessageRows(shownMessages);
-      render(
-        html`
-          <div class="custom-chat-shell">
-            ${
-              s.surface === "slack"
-                ? chatHeader(
-                    s.type === "channel" ? slackTitle(defaultSessionTitle(s), s.title?.trim()) : groupDmTitle(s),
-                    null,
-                    shownMessages,
-                    { shown: 3, named: true },
-                    openInSurface(sessionSlackUrl(s), chatSurface?.label),
-                  )
-                : chatHeader(groupDmTitle(s), chatSurface ? chatSurface.label : "Read-only", shownMessages, {
-                    shown: 5,
-                    named: false,
-                  })
-            }
-            ${
-              slackReply
-                ? nothing
-                : html`<div class="readonly-banner">
-                    This conversation is read-only here.${chatSurface ? ` Reply in ${chatSurface.label}.` : ""}
-                  </div>`
-            }
-            ${backgroundActivityStrip()} ${approvals.length ? ctx.composer.composerApprovalPanel(approvals) : nothing}
-            <section class="chat-scroll readonly-scroll" tabindex="0" aria-label="Conversation">
-              ${pinnedStrip()}
-              <div class="message-stack">
-                ${inheritedHeader()}
-                ${
-                  earlierCount > 0
-                    ? html`<div class="earlier-messages">
-                        <button
-                          class="earlier-messages-btn"
-                          @click=${async (e: Event) => {
-                            const btn = e.currentTarget as HTMLButtonElement;
-                            btn.disabled = true;
-                            btn.textContent = "Loading earlier messages\u2026";
-                            try {
-                              const page = await fetchTranscript(
-                                s.id,
-                                anchorSeq !== null ? { beforeSeq: anchorSeq, tailTurns: TAIL_TURNS } : undefined,
-                              );
-                              if (chatState.sessionId !== s.id) return;
-                              const rawRemaining = page.earlierItems ?? 0;
-                              const remaining = currentEarlierCount(s, rawRemaining);
-                              const split = inheritedTranscript(s, page.items);
-                              mountReadOnly(
-                                s,
-                                [...itemsToMessages(split.current, transcriptModel()), ...messages],
-                                remaining,
-                                rawRemaining > 0 ? (page.items?.[0]?.seq ?? null) : null,
-                                [
-                                  ...itemsToMessages(split.inherited, transcriptModel()),
-                                  ...chatState.inheritedMessages,
-                                ],
-                              );
-                            } catch {
-                              btn.disabled = false;
-                              btn.textContent = "Show earlier messages";
-                            }
-                          }}
-                        >
-                          Show earlier messages
-                        </button>
-                      </div>`
-                    : nothing
-                }
-                ${
-                  shownMessages.length
-                    ? shownMessages.map((m, i) => chatMessage(m, i))
-                    : html`<div class="empty compact">No readable messages in this conversation.</div>`
-                }
-                ${ctx.composer.state.error ? html`<div class="composer-error inline">${ctx.composer.state.error}</div>` : nothing}
-              </div>
-            </section>
-            ${slackReply ? html`<div class="chat-bottom-dock">${slackReply} ${scrollBottomButton()}</div>` : nothing}
-          </div>
-        `,
-        host,
-      );
-      requestAnimationFrame(() => {
-        decorateTextCodeBlocks(host);
-        if (host.isConnected) transcriptViewport.sync(host.querySelector<HTMLElement>(".chat-scroll"));
-      });
-    };
-    const current = (): boolean => readonlyRedraw === draw;
-    const refreshApprovals = async (): Promise<void> => {
-      const result = await fetchSessionApprovals(s.id);
-      if (!current()) return;
-      approvals = result?.approvals ?? [];
-      draw();
-    };
-    readonlyApprove = async (decision) => {
-      if (!current() || chatState.resolvingApprovals.size || !approvals.some((a) => a.requestId === decision.requestId))
-        return;
-      chatState.resolvingApprovals.add(decision.requestId);
-      ctx.composer.state.error = "";
-      draw();
-      let completed = false;
-      try {
-        await runApprovalTurn(new Agent({ initialState: { model: transcriptModel() } }), decision, undefined);
-        completed = true;
-      } catch (error) {
-        if (current()) ctx.composer.state.error = errMessage(error, "Could not send the approval.");
-      } finally {
-        if (current()) {
-          chatState.resolvingApprovals.delete(decision.requestId);
-          await refreshApprovals();
-          if (completed && current()) onDelivery(s.threadRef);
-        }
-      }
-    };
-    readonlyRedraw = draw;
-    void refreshApprovals();
-    draw();
+    chatState.host = host;
+    readOnly.activate(s, container, sameSession, messages);
+    bindAgentLifecycle(agent, s.threadRef, normalStreamFn, onWork, {
+      afterRefresh: () => void readOnly.refreshApprovals(),
+    });
+    void readOnly.refreshApprovals();
+    const forceScroll = !restoreScroll || readOnly.consumeFollowSend();
+    drawActiveChat(agent, { forceScroll });
     if (!priorHost) container.replaceChildren(host);
-    if (!restoreScroll || followReadOnlySend) scrollToBottom();
-    else restoreScroll();
-    followReadOnlySend = false;
-    readOnlyView = { id: s.id, threadRef: s.threadRef, session: s, anchorSeq };
+    if (!forceScroll) restoreScroll();
     ctx.ensureDeliveryStream();
+    const runningSince = s.working ? s.workingSince : undefined;
+    void resumeTrackedRun(agent, s.threadRef, normalStreamFn, onWork, runningSince, s.workingRun);
     consumeBackgroundPanelRequest();
   }
 
@@ -1574,42 +1551,11 @@ export function createChatSurface(
     mountReadOnly(
       s,
       itemsToMessages(split.current, transcriptModel()),
-      currentEarlierCount(s, page.earlierItems ?? 0),
-      page.items?.[0]?.seq ?? null,
+      0,
+      null,
       itemsToMessages(split.inherited, transcriptModel()),
     );
-    setPins(page.pins ?? []);
-  }
-
-  let startingIdeas = false;
-
-  function ideasUnavailable(): boolean {
-    return (
-      startingIdeas ||
-      !chatState.agent ||
-      chatState.agent.state.isStreaming ||
-      Boolean(chatState.pendingSend) ||
-      Boolean(ctx.composer.state.draft) ||
-      Boolean(ctx.composer.state.attachments.length) ||
-      ctx.composer.state.processingFiles
-    );
-  }
-
-  async function showWelcomeIdeas(): Promise<void> {
-    if (ideasUnavailable()) return;
-    startingIdeas = true;
-    const threadRef = `web:${appState.me!.user}:ideas:${crypto.randomUUID()}`;
-    mountContinuable(threadRef, null, null, []);
-    const agent = chatState.agent;
-    try {
-      if (agent) {
-        await ctx.composer.refreshRuntimeSelection(null, agent);
-        await ctx.composer.sendSuggestedPrompt(welcomeIdeasPrompt, agent);
-      }
-    } finally {
-      startingIdeas = false;
-      if (agent && agent === chatState.agent) drawActiveChat(agent);
-    }
+    if (chatState.sessionId === s.id) setTranscriptWindow(page);
   }
 
   function welcomeGreeting(animate = true): TemplateResult {
@@ -1619,9 +1565,7 @@ export function createChatSurface(
           <qm-onboarding-welcome
             .me=${appState.me}
             .animateWelcome=${animate}
-            .onMoreIdeas=${showWelcomeIdeas}
             .onIdea=${(prompt: string) => chatState.agent && ctx.composer.fillSuggestedPrompt(prompt, chatState.agent)}
-            .ideasDisabled=${ideasUnavailable()}
             .base=${withBase("")}
           ></qm-onboarding-welcome>
         </div>
@@ -1629,35 +1573,16 @@ export function createChatSurface(
     `;
   }
 
-  function setTurnRuntime(runtime: TurnRuntime | null): void {
-    chatState.turnRuntime = runtime;
-    if (chatState.agent) drawActiveChat(chatState.agent);
-  }
-
-  function setGoal(goal: GoalStripState | null): void {
-    chatState.goal = goal;
-    if (chatState.agent) drawActiveChat(chatState.agent);
-  }
-
-  function setPins(pins: SessionPin[]): void {
-    chatState.pins = pins;
-    if (chatState.agent) drawActiveChat(chatState.agent);
-    else readonlyRedraw?.();
+  function setTranscriptMetadata(page: TranscriptPage, currentRuntime: TurnRuntime | null = null): void {
+    chatState.turnRuntime = page.runtime ?? currentRuntime;
+    chatState.goal = page.goal ?? null;
+    chatState.pins = page.pins ?? [];
   }
 
   function togglePins(e: Event): void {
     if ((e.target as Element | null)?.closest("a")) return;
     chatState.pinsExpanded = !chatState.pinsExpanded;
-    if (chatState.agent) drawActiveChat(chatState.agent);
-    else readonlyRedraw?.();
-  }
-
-  function linkifiedText(text: string): TemplateResult {
-    return html`${splitLinks(text).map((seg) =>
-      seg.kind === "link"
-        ? html`<a href=${seg.href} target="_blank" rel="noreferrer noopener">${seg.href}</a>`
-        : seg.text,
-    )}`;
+    drawActiveChat();
   }
 
   function pinnedStrip(): TemplateResult | typeof nothing {
@@ -1671,9 +1596,9 @@ export function createChatSurface(
         ${
           expanded
             ? html`<span class="pinned-strip-label">Pinned</span>`
-            : html`<span class="pinned-strip-peek"
-                >${linkifiedText(first.text ?? first.preview ?? `entry #${first.entrySeq}`)}</span
-              >`
+            : html`<div class="pinned-strip-peek">
+                ${markdown(first.text ?? first.preview ?? `entry #${first.entrySeq}`)}
+              </div>`
         }
         <button class="pinned-strip-toggle" aria-expanded=${expanded} title=${expanded ? "Collapse pins" : "Show pins"}>
           ${icon(expanded ? ChevronUp : ChevronDown, 13)}
@@ -1684,8 +1609,8 @@ export function createChatSurface(
           ? pins.map(
               (p) =>
                 html`<div class="pinned-item">
-                  <span class="pinned-item-text">${linkifiedText(p.text ?? p.preview ?? `entry #${p.entrySeq}`)}</span>
-                  ${p.text && p.preview ? html`<span class="pinned-item-preview">${linkifiedText(p.preview)}</span>` : nothing}
+                  <div class="pinned-item-text">${markdown(p.text ?? p.preview ?? `entry #${p.entrySeq}`)}</div>
+                  ${p.text && p.preview ? html`<div class="pinned-item-preview">${markdown(p.preview)}</div>` : nothing}
                 </div>`,
             )
           : nothing
@@ -1693,26 +1618,35 @@ export function createChatSurface(
     </div>`;
   }
 
-  function chatCta(): string {
-    if (chatState.threadRef !== ctaThreadRef) {
-      ctaThreadRef = chatState.threadRef;
-      ctaText = nextChatCta();
-    }
-    return ctaText;
+  function emptyHeading(): TemplateResult {
+    const heading = html`<h1 class="chat-cta">${appState.me?.greeting ?? DEFAULT_GREETING}</h1>`;
+    if (!chatState.fireAndForget) return heading;
+    return html`<div class="ephemeral-empty">${heading} ${fireAndForgetHint()}</div>`;
   }
 
-  function setTranscriptWindow(anchorSeq: number | null, earlierCount: number, hasEarlier = earlierCount > 0): void {
-    chatState.transcriptAnchorSeq = hasEarlier ? anchorSeq : null;
-    chatState.earlierCount = earlierCount;
-    if (chatState.agent) drawActiveChat(chatState.agent);
+  function setTranscriptWindow(page: TranscriptPage): void {
+    chatState.transcriptAnchorSeq = pageAnchor(page);
+    chatState.earlierCount = currentEarlierCount(chatState.forkSession ?? {}, page.earlierItems ?? 0);
+    chatState.loadedPage = chatState.sessionId ? { sessionId: chatState.sessionId, page } : null;
+    setTranscriptMetadata(page);
+    drawActiveChat();
   }
 
-  function earlierNotice(): TemplateResult {
+  function earlierNotice(hidden: number): TemplateResult | typeof nothing {
+    const first = chatState.loadedPage?.page.items[0];
+    const preview = chatState.loadedPage?.page.hasEarlier;
+    if (!hidden && !preview && !chatState.earlierCount) return nothing;
     return html`<div class="earlier-messages">
       <button
         class="earlier-messages-btn"
+        ?data-manual=${!hidden && (preview || (!!first && clearsChat(first)))}
         ?disabled=${chatState.loadingEarlier}
-        @click=${() => void loadEarlierMessages()}
+        @click=${() => {
+          transcriptViewport.open(chatState.agent?.state.messages.slice(0, hidden) ?? []);
+          if (hidden) drawActiveChat();
+          else if (preview && chatState.agent) void replaceTranscriptFromItems(chatState.agent);
+          else void loadEarlierMessages();
+        }}
       >
         ${chatState.loadingEarlier ? "Loading earlier messages…" : "Show earlier messages"}
       </button>
@@ -1740,6 +1674,9 @@ export function createChatSurface(
         ];
       agent.state.messages = [...earlierMessages, ...agent.state.messages];
       const rawRemaining = page.earlierItems ?? 0;
+      const loaded = chatState.loadedPage;
+      if (loaded?.sessionId === sessionId)
+        chatState.loadedPage = { sessionId, page: withEarlierItems(loaded.page, page, anchor) };
       chatState.transcriptAnchorSeq = rawRemaining > 0 ? (page.items?.[0]?.seq ?? null) : null;
       chatState.earlierCount = currentEarlierCount(chatState.forkSession ?? {}, rawRemaining);
       chatState.loadingEarlier = false;
@@ -1804,47 +1741,64 @@ export function createChatSurface(
   ctx.onDensityChange(() => drawActiveChat());
 
   function drawActiveChat(agent = chatState.agent, opts: { forceScroll?: boolean } = {}): void {
-    if (!agent || agent !== chatState.agent || !chatState.host || (!ctx.inbox && appState.currentView !== "chats"))
+    const roSession = readOnly.session();
+    if (
+      ctx.composerOnly ||
+      !agent ||
+      agent !== chatState.agent ||
+      !chatState.host ||
+      (!roSession && !ctx.outsideChats && appState.currentView !== "chats")
+    )
       return;
     for (const message of agent.state.messages) {
       const work = (message as AssistantWork).work;
       if (work?.pendingApprovals) work.pendingApprovals = unresolvedApprovals(work.pendingApprovals);
     }
-    adoptActiveSessionFromList(agent);
-    if (!ctx.visible()) {
-      postCurrentPaneState();
-      return;
+    if (!roSession) {
+      adoptActiveSessionFromList(agent);
+      if (!ctx.visible()) {
+        postCurrentPaneState();
+        return;
+      }
     }
     transcriptViewport.beforeRender();
     const currentMessages = visibleMessages(agent);
-    if (preserveConnectionScroll) {
-      connectionReturnMessageCount ??= currentMessages.length;
-      if (connectionReturnMessageCount !== currentMessages.length) preserveConnectionScroll = false;
+    if (roSession) {
+      readOnly.confirmSlackMessages(currentMessages);
+    } else {
+      if (preserveConnectionScroll) {
+        connectionReturnMessageCount ??= currentMessages.length;
+        if (connectionReturnMessageCount !== currentMessages.length) preserveConnectionScroll = false;
+      }
+      sideChats.sync();
     }
-    sideChats.sync();
-    const messages = chatState.inheritedExpanded
-      ? [...chatState.inheritedMessages, ...currentMessages]
-      : currentMessages;
-    prepareMessageRows(messages);
-    const isNewUser = sessionsState.list.filter((s) => s.id).length === 0;
+    const transcript = [
+      ...(chatState.inheritedExpanded ? chatState.inheritedMessages : []),
+      ...currentMessages,
+      ...(roSession ? readOnly.pendingSlackMessages() : []),
+    ];
+    const messages = isReadOnlySlackView() ? slackRows(transcript) : transcript;
+    prepareMessageRows(messages, agent.state.isStreaming ? agent.state.streamingMessage : undefined);
     const editingApp = appEditSlug(chatState.threadRef, appState.me?.user);
     const welcome = welcomeLayout({
       me: appState.me,
-      sessions: sessionsState.list,
       threadRef: chatState.threadRef,
-      scopeId: chatState.scopeId,
-      isNewUser,
       empty: !messages.length,
       draft: Boolean(ctx.composer.state.draft),
     });
     const showWelcome = !chatState.ephemeral && !ctx.inbox && !editingApp && welcome.show;
+    if (showWelcome) captureWelcomeShown(welcome.variant);
     let messageContent: Array<TemplateResult | typeof nothing> | TemplateResult | typeof nothing = nothing;
     const inheritedOffset = chatState.inheritedExpanded ? chatState.inheritedMessages.length : 0;
+    const start = !botRailLayout() || ctx.inbox || chatState.inheritedExpanded ? 0 : transcriptViewport.start(messages);
     if (messages.length) {
-      messageContent = messages.map(
-        (m, i) =>
-          html`${settledChatMessage(m, i - inheritedOffset, agent.state.isStreaming && m === agent.state.streamingMessage)}${sideChats.markers(messageEntrySeqs(m), i - inheritedOffset + chatState.inheritedMessages.length)}`,
-      );
+      messageContent = messages.slice(start).map((m, offset) => {
+        const i = start + offset;
+        const at = workRows.drawn.get(i) ?? i;
+        const row = messages[at]!;
+        const live = (workRows.tails.get(row) ?? row) === liveRow;
+        return html`${settledChatMessage(row, at - inheritedOffset, live)}${roSession ? nothing : sideChats.markers(messageEntrySeqs(m), i - inheritedOffset + chatState.inheritedMessages.length)}`;
+      });
     }
     const tier = ctx.density();
     const glanceTier = tier === "card" || tier === "strip" ? tier : null;
@@ -1858,7 +1812,7 @@ export function createChatSurface(
       !glanceTier &&
       (!ctx.pane || tier === "full") &&
       !chatState.sessionId &&
-      (chatState.scopeId === null || chatState.scopeId === `personal:${appState.me?.user}`) &&
+      (chatState.scopeId === null || chatState.scopeId === appState.me?.personalScope) &&
       !agent.state.isStreaming;
     const me = appState.me;
     const redrawSuggestions = () => {
@@ -1877,11 +1831,81 @@ export function createChatSurface(
         })
       : nothing;
     let content: TemplateResult;
-    if (ctx.inbox) {
+    const drop = {
+      onDragEnter: (event: DragEvent) => ctx.composer.onDragEnter(event),
+      onDragOver: (event: DragEvent) => ctx.composer.onDragOver(event),
+      onDragLeave: (event: DragEvent) => ctx.composer.onDragLeave(event),
+      onDrop: (event: DragEvent) => void ctx.composer.onDrop(event, agent),
+      overlay: ctx.composer.state.dragging
+        ? html`<div class="drop-overlay">
+            <div class="drop-overlay-card">${icon(Files, 30)}<span>Drop files or folders to attach</span></div>
+          </div>`
+        : nothing,
+    };
+    if (roSession) {
+      watchSubagents(roSession.id, subagentRows(sessionsState.list, roSession.id));
+      const approvals = [...readOnly.approvals(), ...delegatedApprovals()];
+      const chatSurface = chatSurfaceOf(roSession);
+      const slackReply = readOnly.slackReply();
+      const slackUrl = sessionSlackUrl(roSession);
+      let header: TemplateResult | typeof nothing = nothing;
+      if (roSession.surface !== "slack")
+        header = chatHeader(groupDmTitle(roSession), chatSurface ? chatSurface.label : "Read-only", messages, {
+          shown: 5,
+          named: false,
+        });
+      else if (ctx.pane && slackUrl) {
+        const people = conversationParticipants(messages);
+        setPaneHeaderExtra(
+          roSession.id,
+          people.map((person) => `${person.key}:${person.avatarUrl ?? ""}`).join(","),
+          html`${namedParticipants(people, 3)}${openInSurface(slackUrl, chatSurface?.label)}`,
+        );
+      } else
+        header = chatHeader(
+          roSession.type === "channel"
+            ? slackTitle(defaultSessionTitle(roSession), roSession.title?.trim())
+            : groupDmTitle(roSession),
+          null,
+          messages,
+          { shown: 3, named: true },
+          openInSurface(slackUrl, chatSurface?.label),
+        );
+      content = html`
+        <div class="custom-chat-shell">
+          ${header}
+          ${
+            slackReply
+              ? nothing
+              : html`<div class="readonly-banner">
+                  This conversation is read-only here.${chatSurface ? ` Reply in ${chatSurface.label}.` : ""}
+                </div>`
+          }
+          ${swarmUi.strip(roSession.id)} ${backgroundActivityStrip()}
+          ${approvals.length ? ctx.composer.composerApprovalPanel(approvals) : nothing}
+          <section class="chat-scroll readonly-scroll" tabindex="0" aria-label="Conversation">
+            ${pinnedStrip()}
+            <div class="message-stack">
+              ${inheritedHeader()} ${earlierNotice(start)} ${messageContent}
+              ${
+                !messages.length && !agent.state.isStreaming
+                  ? html`<div class="empty compact">No readable messages in this conversation.</div>`
+                  : nothing
+              }
+              ${liveWorkStatus(agent)} ${slackBranchFooter(roSession, agent)}
+              ${ctx.composer.state.error ? html`<div class="composer-error inline">${ctx.composer.state.error}</div>` : nothing}
+            </div>
+          </section>
+          <div class="chat-bottom-dock">
+            ${goalStrip(agent, { readOnly: true })} ${slackReply ?? nothing} ${scrollBottomButton()}
+          </div>
+        </div>
+      `;
+    } else if (ctx.inbox) {
       content = assistantSidebar({
         context: ctx.inbox.context(),
-        messages: html`${pinnedStrip()} ${inheritedHeader()} ${chatState.earlierCount > 0 ? earlierNotice() : nothing}
-        ${messageContent} ${waitingSteerRows(agent)}
+        messages: html`${pinnedStrip()} ${inheritedHeader()} ${earlierNotice(start)} ${messageContent}
+        ${waitingSteerRows(agent)}
         ${showStateError(messages, agent.state.errorMessage) ? html`<div class="composer-error inline">${agent.state.errorMessage}</div>` : nothing}`,
         status: liveWorkStatus(agent),
         busy: agent.state.isStreaming,
@@ -1890,36 +1914,22 @@ export function createChatSurface(
         ${swarmUi.strip(chatState.sessionId)} ${backgroundActivityStrip()}`,
         composer: ctx.composer.composerForm(agent),
         onPrompt: (prompt) => ctx.composer.fillSuggestedPrompt(prompt, agent),
-        onDragEnter: (event) => ctx.composer.onDragEnter(event),
-        onDragOver: (event) => ctx.composer.onDragOver(event),
-        onDragLeave: (event) => ctx.composer.onDragLeave(event),
-        onDrop: (event) => void ctx.composer.onDrop(event, agent),
-        overlay: ctx.composer.state.dragging
-          ? html`<div class="drop-overlay">
-              <div class="drop-overlay-card">${icon(Files, 30)}<span>Drop files or folders to attach</span></div>
-            </div>`
-          : nothing,
+        ...drop,
       });
     } else {
       content = html`
         <div class="side-chat-layout" @keydown=${sideChats.onKeydown}>
           <div
             class="custom-chat-shell ${editingApp ? "app-edit-chat" : ""} ${ctx.pane ? "in-pane" : ""} ${ctx.composer.state.dragging ? "dragging" : ""} ${
-              emptyChat && !glanceTier && !editingApp ? "empty-chat" : ""
+              emptyChat && !glanceTier && !editingApp ? `empty-chat ${showWelcome ? "welcome-chat" : ""}` : ""
             }"
-            @dragenter=${(e: DragEvent) => ctx.composer.onDragEnter(e)}
-            @dragover=${(e: DragEvent) => ctx.composer.onDragOver(e)}
-            @dragleave=${(e: DragEvent) => ctx.composer.onDragLeave(e)}
-            @drop=${(e: DragEvent) => void ctx.composer.onDrop(e, agent)}
+            @dragenter=${drop.onDragEnter}
+            @dragover=${drop.onDragOver}
+            @dragleave=${drop.onDragLeave}
+            @drop=${drop.onDrop}
           >
-            ${
-              ctx.composer.state.dragging
-                ? html`<div class="drop-overlay">
-                    <div class="drop-overlay-card">${icon(Files, 30)}<span>Drop files or folders to attach</span></div>
-                  </div>`
-                : nothing
-            }
-            ${uiCanvasPanel(ctx)} ${glanceTier || ctx.pane || editingApp ? nothing : sessionTopbar(emptyChat)}
+            ${drop.overlay} ${uiCanvasPanel(ctx)}
+            ${glanceTier || ctx.pane || editingApp ? nothing : sessionTopbar(emptyChat)}
             ${glanceTier ? paneGlance(agent, messages, glanceTier) : nothing}
             <section
               class="chat-scroll"
@@ -1933,17 +1943,13 @@ export function createChatSurface(
             >
               ${pinnedStrip()}
               <div
-                class="message-stack ${emptyChat ? "empty-stack" : ""} ${sideChats.hasChats() ? "with-side-chats" : ""}"
+                class="message-stack ${emptyChat ? "empty-stack" : ""} ${sideChats.hasChats() ? "with-side-chats" : ""} ${chatState.groupLayout ? "group-chat" : ""}"
               >
                 ${showWelcome ? welcomeGreeting(!messages.length) : nothing} ${inheritedHeader()}
-                ${chatState.earlierCount > 0 ? earlierNotice() : nothing} ${messageContent} ${waitingSteerRows(agent)}
+                ${earlierNotice(start)} ${messageContent} ${waitingSteerRows(agent)}
                 ${glanceTier ? nothing : liveWorkStatus(agent)}
                 ${emptyChat && chatState.ephemeral ? ephemeralEmptyTpl() : nothing}
-                ${
-                  emptyChat && !chatState.ephemeral && !isNewUser && !editingApp && !showWelcome
-                    ? html`<h1 class="chat-cta">${chatCta()}</h1>`
-                    : nothing
-                }
+                ${emptyChat && !chatState.ephemeral && !editingApp && !showWelcome ? emptyHeading() : nothing}
                 ${ctx.pane ? suggestions : nothing}
                 ${showStateError(messages, agent.state.errorMessage) ? html`<div class="composer-error inline">${agent.state.errorMessage}</div>` : nothing}
               </div>
@@ -1965,31 +1971,39 @@ export function createChatSurface(
     requestAnimationFrame(() => {
       if (chatState.host !== host || chatState.agent !== agent || !host.isConnected) return;
       decorateTextCodeBlocks(host);
-      ctx.composer.resizeComposer();
-      scrollTranscript(opts.forceScroll);
+      if (roSession) {
+        if (opts.forceScroll) scrollToBottom();
+        transcriptViewport.sync(host.querySelector<HTMLElement>(".chat-scroll"));
+      } else {
+        ctx.composer.resizeComposer();
+        scrollTranscript(opts.forceScroll);
+      }
     });
-    postCurrentPaneState();
+    if (!roSession) postCurrentPaneState();
+  }
+
+  function listedSession(): CoreSession | undefined {
+    return sessionsState.list.find((s) =>
+      chatState.sessionId
+        ? s.id === chatState.sessionId
+        : Boolean(chatState.threadRef) && s.threadRef === chatState.threadRef,
+    );
   }
 
   function sessionTopbar(emptyChat = false): TemplateResult | typeof nothing {
     if (chatState.ephemeral) return ephemeralTopbarTpl(emptyChat, () => newTemporaryChat());
     const scope = chatState.scopeId;
-    const session = sessionsState.list.find((s) =>
-      chatState.sessionId
-        ? s.id === chatState.sessionId
-        : Boolean(chatState.threadRef) && s.threadRef === chatState.threadRef,
-    );
+    const session = listedSession();
     const currentSession = session ?? chatState.forkSession;
     const parentId = currentSession?.parentSessionId;
     const parent = parentId ? sessionsState.list.find((row) => row.id === parentId) : undefined;
     const title = currentSession?.title?.trim() ?? "";
-    const crumb = scope && !scope.startsWith("personal:") ? scopeTitle(scope, chatState.contextName) : null;
+    const crumb = scopeCrumb(currentSession ? contextScope(currentSession) : scope, chatState.contextName);
     const forkedFrom =
       chatState.forkSession && chatState.sessionId === chatState.forkSession.id
         ? chatState.forkSession.forkedFrom
         : undefined;
     return sessionTopbarTpl({
-      sessionId: chatState.sessionId ?? session?.id,
       crumb,
       title,
       parent: parentId
@@ -2002,19 +2016,9 @@ export function createChatSurface(
           }
         : null,
       persona: sessionPersonaChip(currentSession),
-      onCrumb: crumb && scope ? () => openProjectPage(scope) : null,
-      toolCount: scope ? (t) => scopeToolCount(t, scope, () => drawActiveChat()) : null,
-      onTool: (tool) => {
-        setScopedSession({
-          scopeId: scope ?? "",
-          sessionId: chatState.sessionId,
-          threadRef: chatState.threadRef,
-          title: title || "New chat",
-          crumb,
-        });
-        if (scope && (tool === "crons" || tool === "files" || tool === "apps")) contextsState.selected = scope;
-        switchView(tool);
-      },
+      fireAndForget: Boolean(currentSession?.fireAndForget),
+      onCrumb: crumb && scope ? () => openContextPage(scope) : null,
+      members: membersButtonTpl(scope, { sessionId: chatState.sessionId ?? session?.id ?? null, title }),
     });
   }
 
@@ -2023,6 +2027,7 @@ export function createChatSurface(
   function conversationParticipants(messages: AgentMessage[]): Participant[] {
     const seen = new Map<string, Participant>();
     for (const message of messages) {
+      if (message.role !== "user" && message.role !== "user-with-attachments") continue;
       const name = (message as { speaker?: string }).speaker?.trim();
       if (!name) continue;
       const member = speakerMember(message);
@@ -2047,6 +2052,12 @@ export function createChatSurface(
     return `${named.join(", ")}${people.length > shown ? ` +${people.length - shown}` : ""}`;
   }
 
+  function namedParticipants(people: Participant[], shown: number): TemplateResult {
+    return html`${participantStack(people.slice(0, shown), shown)}${
+      people.length ? html`<span class="chat-participant-names">${peopleNames(people, shown)}</span>` : nothing
+    }`;
+  }
+
   function chatHeader(
     title: string | TemplateResult,
     subtitle: string | null,
@@ -2061,14 +2072,14 @@ export function createChatSurface(
           <div class="chat-title" dir="auto">${title}</div>
           ${subtitle === null ? nothing : html`<div class="chat-subtitle">${subtitle}</div>`}
         </div>
-        ${participantStack(people.named ? participants.slice(0, people.shown) : participants, people.shown)}
-        ${people.named && participants.length ? html`<span class="chat-participant-names">${peopleNames(participants, people.shown)}</span>` : nothing}
+        ${people.named ? namedParticipants(participants, people.shown) : participantStack(participants, people.shown)}
         ${action}
       </header>
     `;
   }
 
   async function retryFailedSend(message: AgentMessage, index: number): Promise<void> {
+    if (readOnly.retrySlackMessage(message)) return;
     const agent = chatState.agent;
     if (!agent || agent.state.isStreaming || agent.state.messages[index] !== message) return;
     const failed = message as AgentMessage & { sendFailure?: string };
@@ -2094,32 +2105,36 @@ export function createChatSurface(
     index: number,
     isStreaming: boolean,
   ): TemplateResult | typeof nothing {
-    if (rendersInsideWork(message)) return nothing;
+    if (rendersInsideWork(message) || absorbedRow(message)) return nothing;
     const msg = message as AssistantWork & {
       stopReason?: string;
       errorMessage?: string;
       approvalDecision?: string;
       sendFailure?: string;
     };
-    const work = msg.work;
+    const work = (workRows.folded.get(message) ?? msg).work;
+    const facesResolveLater = (message as { note?: string }).note === "members_changed";
     const cacheable =
       !isStreaming &&
+      !facesResolveLater &&
       !(message as { subagentMail?: SubagentMailRef }).subagentMail &&
+      !versions.earlier.has(message) &&
       !activityItems(work?.activity ?? []).some(
         (item) => item.kind === "SteeringMessage" || ["session", "sessions", "subagents"].includes(item.tool ?? ""),
       ) &&
       (!work || ((work.status === "complete" || work.status === "failed") && !work.pendingApprovals?.length));
     if (!cacheable) return chatMessage(message, index, isStreaming);
-    const forkable = Boolean(chatState.threadRef && chatState.sessionId && chatState.agent);
+    const forkable = Boolean(!readOnly.active() && chatState.threadRef && chatState.sessionId && chatState.agent);
     const forking = pendingFork !== null;
     const speaker = speakerLabelFor(message);
     const speakerLabel =
       message.role === "assistant" && chatState.labelSpeakers
-        ? `${chatState.assistantSpeakerLabel || brandName()}\n${slackAppIcon(chatState.forkSession, message, appState.me?.slackAppIconUrl) ?? ""}`
-        : speaker && `${speaker}\n${speakerMember(message)?.avatarUrl ?? ""}\n${continuedSpeakerRows.has(message)}`;
+        ? Object.values(assistantSpeaker(message)).join("\n")
+        : `${chatState.labelSpeakers}\n${chatState.groupLayout}\n${speaker ?? ""}\n${(speaker && !sentByViewer(message) && speakerMember(message)?.avatarUrl) || ""}\n${continuedSpeakerRows.has(message)}`;
     const edited = Boolean((message as { edited?: boolean }).edited);
     const deleted = Boolean((message as { deleted?: boolean }).deleted);
     const day = new Date().toDateString();
+    const modelConnect = offersModelConnect(message);
     const hit = settledRowCache.get(message as object);
     if (
       hit &&
@@ -2131,6 +2146,7 @@ export function createChatSurface(
       hit.deliveredFiles === msg.deliveredFiles &&
       hit.stopReason === msg.stopReason &&
       hit.errorMessage === msg.errorMessage &&
+      hit.modelConnect === modelConnect &&
       hit.approvalDecision === msg.approvalDecision &&
       hit.sendFailure === msg.sendFailure &&
       hit.forkable === forkable &&
@@ -2151,6 +2167,7 @@ export function createChatSurface(
       deliveredFiles: msg.deliveredFiles,
       stopReason: msg.stopReason,
       errorMessage: msg.errorMessage,
+      modelConnect,
       approvalDecision: msg.approvalDecision,
       sendFailure: msg.sendFailure,
       forkable,
@@ -2171,7 +2188,7 @@ export function createChatSurface(
   ): TemplateResult | typeof nothing {
     if (hiddenMessage(message) || slackReactions.reactionRows.has(message)) return nothing;
     const role = (message as { role?: string }).role;
-    if (!inline && rendersInsideWork(message)) return nothing;
+    if (!inline && (rendersInsideWork(message) || absorbedRow(message))) return nothing;
     if (role === "user" || role === "user-with-attachments") {
       const mail = (message as { subagentMail?: SubagentMailRef }).subagentMail;
       if (mail) {
@@ -2188,89 +2205,83 @@ export function createChatSurface(
       }
 
       const rawText = messageText(message);
-      const quote = isSideChatSurface() && index === 0 ? chatState.forkSession?.sideChat?.quote : undefined;
-      const excerpt = quote ? sideChatExcerpt(quote) : "";
-      const displayText = excerpt && rawText.startsWith(excerpt) ? rawText.slice(excerpt.length) : rawText;
+      const displayText = withoutSideChatExcerpt(
+        rawText,
+        isSideChatSurface() && index === 0 ? chatState.forkSession?.sideChat?.quote : undefined,
+      );
       const attachments = ((message as UserMessageWithAttachments).attachments ?? []) as UserAttachmentView[];
       const sendFailure = (message as { sendFailure?: string }).sendFailure;
       const speaker = speakerLabelFor(message);
       const deleted = Boolean((message as { deleted?: boolean }).deleted);
       const edited = !deleted && Boolean((message as { edited?: boolean }).edited);
+      const gallery = attachmentGallery(attachments, userVisual, (attachment) =>
+        userAttachmentBadge(attachment, attachments),
+      );
+      const failure = sendFailure
+        ? html`<div class="send-failure" role="alert">
+            <span>${sendFailure}</span>
+            <button class="btn compact" type="button" @click=${() => void retryFailedSend(message, index)}>
+              ${icon(RefreshCw, 12)} Retry
+            </button>
+            ${reconnectSlackLink(message)}
+            ${
+              readOnly.editableSlackMessage(message)
+                ? html`<button class="btn compact" type="button" @click=${() => readOnly.editSlackMessage(message)}>
+                    Edit
+                  </button>`
+                : nothing
+            }
+          </div>`
+        : nothing;
       if (ctx.inbox)
         return assistantMessage({
           role: "human",
           text: `${messageText(message)}${edited || deleted ? ` (${deleted ? "deleted" : "edited"})` : ""}`,
           index,
           entrySeqs: messageEntrySeqs(message).join(" "),
-          before: html`${speakerLabelTpl(speaker, message)}${attachmentGallery(attachments, userVisual, (attachment) => userAttachmentBadge(attachment, attachments))}`,
-          after: sendFailure
-            ? html`<div class="send-failure">
-                <span>${sendFailure}</span
-                ><button class="btn compact" type="button" @click=${() => void retryFailedSend(message, index)}>
-                  ${icon(RefreshCw, 12)} Retry
-                </button>
-              </div>`
-            : nothing,
+          before: html`${speakerLabelTpl(speaker, message)}${gallery}`,
+          after: failure,
           meta: messageMeta(message, index),
         });
       return html`
         <article
-          class="message-row user-row ${speaker ? "named-user-row" : ""} ${inline ? "steered-row" : ""} ${fromSomeoneElse(message, appState.me?.user) ? "others-row" : ""} ${continuedSpeakerRows.has(message) ? "continued-row" : ""} ${slackOutbox.sending(message) ? "sending-row" : ""}"
+          class="message-row user-row ${speaker && !sentByViewer(message) ? "named-user-row" : ""} ${inline ? "steered-row" : ""} ${fromSomeoneElse(message, appState.me?.user) ? "others-row" : ""} ${continuedSpeakerRows.has(message) ? "continued-row" : ""} ${slackOutbox.holds(message) ? "sending-row" : ""}"
           data-index=${index}
           data-entry-seqs=${messageEntrySeqs(message).join(" ")}
         >
-          ${speakerLabelTpl(speaker, message)}
-          ${attachmentGallery(attachments, userVisual, (attachment) => userAttachmentBadge(attachment, attachments))}
+          ${speaker && avatarBesideBubble(message) ? speakerFaceTpl(speaker, message) : nothing}
+          ${speakerLabelTpl(speaker, message)} ${gallery}
           <div
             class="message-bubble user-bubble ${deleted ? "deleted-bubble" : ""}"
             ?hidden=${!messageText(message).trim() && !edited && !deleted}
           >
             <div class="pin-content">
-              ${isReadOnlySlackView() ? slackWireBubble(displayText, slackSelf()) : markdown(displayText)}
+              ${isReadOnlySlackView() ? slackWireBubble(displayText) : markdown(displayText)}
               ${edited || deleted ? html`<span class="revision-badge">(${deleted ? "deleted" : "edited"})</span>` : nothing}
             </div>
             <button class="pin-toggle" type="button" hidden aria-expanded="false">
               <span class="pin-toggle-label">Show more</span>${icon(ChevronDown, 14)}
             </button>
           </div>
-          ${reactionChips(slackReactions.onMessage.get(message))}
-          ${
-            sendFailure
-              ? html`<div class="send-failure">
-                  <span>${sendFailure}</span>
-                  <button class="btn compact" type="button" @click=${() => void retryFailedSend(message, index)}>
-                    ${icon(RefreshCw, 12)} Retry
-                  </button>
-                </div>`
-              : nothing
-          }
-          ${messageMeta(message, index)}
+          ${reactionChips(slackReactions.onMessage.get(message))} ${failure} ${messageMeta(message, index)}
         </article>
       `;
     }
     if (role === "approval-decision") {
-      const decision = message as unknown as HistoryApprovalDecision;
-      let label = decision.declined === "expired" ? "Approval expired" : "Approval denied";
-      if (decision.approved) {
-        const labels: Record<string, string> = {
-          once: "Approved once",
-          session: "Approved for this session",
-          always: "Approved always",
-        };
-        label = labels[decision.scope ?? "once"] ?? "Approved";
-      }
       return html`<article
-        class="message-row system-note-row"
+        class="message-row approval-record-row"
         data-index=${index}
         data-entry-seqs=${messageEntrySeqs(message).join(" ")}
       >
-        <div class="system-note approval-decision">
-          ${label}<code class="approval-cmd approval-cmd-full">${decision.command}</code>
-        </div>
+        ${approvalRecord(message as unknown as HistoryApprovalDecision)}
       </article>`;
     }
     if (role === "system-note") {
       const note = message as unknown as HistorySystemNote;
+      if (note.note === "members_changed")
+        return html`<article class="message-row system-note-row" data-index=${index}>
+          ${membersChangedNoteTpl(note, chatState.sessionId)}
+        </article>`;
       const row = (body: TemplateResult) => html`
         <article
           class="message-row system-note-row"
@@ -2295,11 +2306,14 @@ export function createChatSurface(
       );
     }
     if (role === "assistant") {
-      const msg = message as AssistantMessage;
+      const shown = workRows.folded.get(message) ?? message;
+      const msg = (versions.superseded.has(message) ? { ...shown, content: [] } : shown) as AssistantMessage;
       if ((msg as AssistantWork).retryableSend) return nothing;
       const work = (msg as AssistantWork).work;
       const text = assistantDisplayText(messageText(msg)).trim();
       const hasText = Boolean(text);
+      const tail = (workRows.tails.get(message) ?? message) as AssistantWork;
+      const typing = isStreaming && tail === message;
       const showWork =
         (msg as AssistantWork & { approvalDecision?: string }).approvalDecision !== "denied" &&
         shouldShowWork(work, isStreaming || msg.stopReason === "error" || msg.stopReason === "aborted" ? "" : text);
@@ -2307,22 +2321,23 @@ export function createChatSurface(
       let workView: TemplateResult | typeof nothing =
         work && steeringOnly.length ? html`${steeringOnly.map((item) => renderTimelineItem(item, work))}` : nothing;
       if (showWork) {
-        const workText = isStreaming ? messageText(msg) : text;
+        const workText = isStreaming ? messageText(tail) : text;
         workView = workBlock(
           work,
           isStreaming,
           msg.stopReason === "aborted" || msg.stopReason === "error" ? "" : workText,
-          (msg as AssistantWork).streamingBaseline ?? "",
+          tail.streamingBaseline ?? "",
         );
       }
+      const liveWork = tail.work;
       const preStep =
         isStreaming &&
         !showWork &&
         runSlot.stopGeneration !== runSlot.generation &&
-        (chatState.liveWork ?? work) === work &&
-        preStepWork(work) &&
-        !text.trim();
-      if (preStep) workView = preStepHead(work);
+        (chatState.liveWork ?? liveWork) === liveWork &&
+        preStepWork(liveWork) &&
+        !assistantDisplayText(messageText(tail)).trim();
+      if (preStep) workView = preStepHead(liveWork);
       if (msg.stopReason === "aborted") {
         workView = work ? workBlock(work, false, "", "", true) : html`<div class="stopped-head">You stopped</div>`;
       }
@@ -2339,38 +2354,43 @@ export function createChatSurface(
         return assistantMessage({
           role: "agent",
           index,
-          entrySeqs: messageEntrySeqs(message)
-            .filter((seq) => !inlineSteers.has(seq))
-            .join(" "),
+          entrySeqs: rowEntrySeqs(
+            versions,
+            message,
+            messageEntrySeqs(msg).filter((seq) => !inlineSteers.has(seq)),
+          ),
           streaming: isStreaming,
-          content: html`${workView} ${assistantContent(msg, isStreaming, showWork)} ${assistantFileList(deliveredFiles)}
-          ${msg.stopReason === "error" && msg.errorMessage ? html`<div class="composer-error inline">${msg.errorMessage}</div>` : nothing}`,
-          meta: isStreaming ? nothing : messageMeta(msg, index),
+          content: html`${workView} ${assistantContent(msg, isStreaming, showWork, draftsAboveReply(message))}
+          ${assistantFileList(deliveredFiles)} ${turnError(message, msg)} ${replyVersionsPanel(versions, message)}`,
+          meta: isStreaming ? nothing : messageMeta(message, index),
         });
       const labeled = chatState.labelSpeakers;
-      const workBelow = isReadOnlySlackView();
+      const speaker = assistantSpeaker(msg);
+      const workBelow = workBelowReply();
       return html`
         <article
           class="message-row assistant-row ${labeled ? "named-assistant-row" : ""} ${isStreaming ? "streaming" : ""} ${continuedSpeakerRows.has(message) ? "continued-row" : ""}"
           data-index=${index}
-          data-entry-seqs=${messageEntrySeqs(message)
-            .filter((seq) => !inlineSteers.has(seq))
-            .join(" ")}
+          data-entry-seqs=${rowEntrySeqs(
+            versions,
+            message,
+            messageEntrySeqs(msg).filter((seq) => !inlineSteers.has(seq)),
+          )}
         >
           ${
             labeled && !continuedSpeakerRows.has(message)
               ? html`<div class="speaker-label">
-                  ${brandMark(slackAppIcon(chatState.forkSession, msg, appState.me?.slackAppIconUrl))}<span>${chatState.assistantSpeakerLabel || brandName()}</span>${isReadOnlySlackView() ? appTag() : nothing}${speakerTime(msg)}
+                  ${brandMark(speaker.icon)}<span>${speaker.name}</span>${isReadOnlySlackView() ? appTag() : nothing}${speakerTime(msg)}
                 </div>`
               : nothing
           }
           ${viaLine(msg as AssistantWork)}
           <div class="assistant-body">
-            ${workBelow ? nothing : workView} ${assistantContent(msg, isStreaming, showWork)}
-            ${assistantFileList(deliveredFiles)}
-            ${msg.stopReason === "error" && msg.errorMessage ? html`<div class="composer-error inline">${msg.errorMessage}</div>` : nothing}
+            ${workBelow ? nothing : workView} ${assistantContent(msg, typing, showWork, draftsAboveReply(message))}
+            ${assistantFileList(deliveredFiles)} ${turnError(message, msg)}
             ${workBelow && workView !== nothing ? html`<div class="slack-work">${workView}</div>` : nothing}
-            ${reactionChips(slackReactions.onMessage.get(message))} ${isStreaming ? nothing : messageMeta(msg, index)}
+            ${reactionChips(slackReactions.onMessage.get(message))} ${typing ? nothing : messageMeta(message, index)}
+            ${replyVersionsPanel(versions, message)}
           </div>
         </article>
       `;
@@ -2380,7 +2400,7 @@ export function createChatSurface(
 
   function copyableText(message: AgentMessage): string {
     const raw = message.role === "assistant" ? assistantDisplayText(messageText(message)) : messageText(message);
-    if (!isReadOnlySlackView()) return raw;
+    if (!isReadOnlySlackView()) return plainMentions(raw, mentionName);
     const role = (message as { role?: string }).role;
     return role === "user" || role === "user-with-attachments" ? slackWireToPlain(raw) : stripSlackDirectives(raw);
   }
@@ -2389,10 +2409,14 @@ export function createChatSurface(
     const text = copyableText(message).trim();
     const ts = (message as { timestamp?: number }).timestamp;
     if (!text && ts === undefined) return nothing;
-    const forkable = Boolean(index >= 0 && chatState.threadRef && chatState.sessionId && chatState.agent);
+    const forkable = Boolean(
+      !readOnly.active() && index >= 0 && chatState.threadRef && chatState.sessionId && chatState.agent,
+    );
+    const earlier = versions.earlier.get(message);
     return html`
-      <div class="message-meta">
+      <div class="message-meta ${earlier ? "has-versions" : ""}">
         ${ts !== undefined ? html`<span class="message-time">${formatMessageTime(ts)}</span>` : nothing}
+        ${earlier ? replyVersionsToggle(message, () => drawActiveChat()) : nothing}
         ${
           text
             ? html`<button
@@ -2449,12 +2473,14 @@ export function createChatSurface(
     const pendingRef = `web:fork:${crypto.randomUUID()}`;
     pendingFork = { index };
     ctx.composer.state.error = "";
-    addPendingSession(pendingRef, chatState.scopeId, chatState.contextName, true);
+    const source = listedSession();
+    const scope = source ? contextScope(source) : chatState.scopeId;
+    addPendingSession(pendingRef, scope, scope ? chatState.contextName : null, true);
     if (chatState.scopeId) sessionsState.collapsedProjectScopes.delete(chatState.scopeId);
     renderList();
     drawActiveChat();
     try {
-      const { items } = await fetchTranscript(sessionId);
+      const { items } = await fetchTranscript(sessionId, { sinceSeq: forkCutSinceSeq(messages, index, floorSeq) });
       const upToSeq = forkCutSeq(items, messages, index, floorSeq);
       if (upToSeq === undefined) throw new Error("That message is still saving. Try forking again in a moment.");
       const forked = await forkSession(sessionId, upToSeq);
@@ -2520,78 +2546,126 @@ export function createChatSurface(
     </section>`;
   }
 
-  function slackSelf(): string {
-    return (appState.me?.user?.split("@")[0] ?? "").trim().toLowerCase();
-  }
-
   function isReadOnlySlackView(): boolean {
-    return !chatState.agent && chatState.forkSession?.surface === "slack";
+    return readOnly.active() && chatState.forkSession?.surface === "slack";
   }
 
   function workTimeline(work: WorkBlock, finalText: string): TimelineItem[] {
-    const timeline = messageWorkTimeline(work, finalText);
+    const timeline = messageWorkTimeline(work, finalText, replyDrafts);
     return isReadOnlySlackView() ? timeline.filter((item) => item.kind !== "steer") : timeline;
+  }
+
+  function workBelowReply(): boolean {
+    return !ctx.inbox && isReadOnlySlackView();
   }
 
   function rendersInsideWork(message: AgentMessage): boolean {
     return Boolean((message as { steered?: boolean }).steered) && !isReadOnlySlackView();
   }
 
+  function absorbedRow(message: AgentMessage): boolean {
+    return workRows.absorbed.has(message) || (versions.absorbed.has(message) && rowShows(message) === "nothing");
+  }
+
+  function ownWork(message: AgentMessage): WorkBlock | undefined {
+    const row = message as AssistantWork;
+    if (message === liveRow || row.stopReason === "aborted") return row.work;
+    const blank = versions.superseded.has(message) || row.stopReason === "error";
+    return shouldShowWork(row.work, blank ? "" : assistantDisplayText(messageText(row))) ? row.work : undefined;
+  }
+
+  function draftsAboveReply(message: AgentMessage): ReturnType<typeof retractedReplies> {
+    const row = message as AssistantWork;
+    const text = message === liveRow || versions.superseded.has(message) ? "" : messageText(message);
+    return row.work && assistantDisplayText(text).trim() ? retractedReplies(row.work) : [];
+  }
+
+  function rowShows(message: AgentMessage): RowShows {
+    if (hiddenMessage(message) || slackReactions.reactionRows.has(message) || rendersInsideWork(message))
+      return "nothing";
+    const row = message as AssistantWork & { approvalDecision?: string };
+    const live = message === liveRow;
+    const work = (): RowShows => (ownWork(message) ? "work" : "nothing");
+    if (versions.absorbed.has(message)) return work();
+    if (row.role !== "assistant" || row.approvalDecision) return "other";
+    if (row.retryableSend) return "nothing";
+    if (row.stopReason === "aborted") return "work then reply";
+    const text = versions.superseded.has(message)
+      ? ""
+      : replyText(messageText(row), row.work, live, live && shouldShowWork(row.work, "")).trim();
+    if (text || row.deliveredFiles?.length || row.continuing || row.stopReason === "error")
+      return workBelowReply() ? "reply then work" : "work then reply";
+    return work();
+  }
+
   function assistantDisplayText(text: string): string {
     return isReadOnlySlackView() ? stripSlackDirectives(text) : text;
   }
 
-  function assistantText(
-    text: string,
-    returnKey: string | null,
-    body: (text: string) => TemplateResult,
-  ): TemplateResult[] {
-    const parts: TemplateResult[] = [];
-    for (const [partIndex, part] of setupContent(text).entries()) {
-      if (part.type !== "text") {
-        if (returnKey !== null)
-          parts.push(
-            html`<qm-onboarding-welcome
-              .me=${appState.me}
-              .base=${withBase("")}
-              .widget=${part.type === "setup" ? "apps" : part.type}
-              .toolkit=${part.type === "setup" ? (part.toolkit ?? "") : ""}
-              .onConnected=${continueAfterConnection}
-              .returnKey=${`${returnKey}:${partIndex}`}
-              .setupOnly=${true}
-              .animateWelcome=${false}
-            ></qm-onboarding-welcome>`,
-          );
-        continue;
-      }
-      const links = part.text.trim() ? connectorLinksIn(part.text, location.origin) : [];
-      const shown = links.length ? stripConnectorLinks(part.text, links) : part.text;
-      if (shown.trim()) parts.push(body(shown));
-      for (const link of links) parts.push(connectorWidget(link));
-    }
-    return parts;
+  function workHoldsText(work: WorkBlock | undefined, isStreaming: boolean): boolean {
+    if (!isStreaming || !work || currentTextPhase(work)?.phase === "final_answer") return false;
+    return work.status === "working" || work.status === "thinking";
   }
 
-  function assistantContent(message: AssistantMessage, isStreaming = false, hasWork = false): TemplateResult[] {
+  function replyText(text: string, work: WorkBlock | undefined, isStreaming: boolean, hasWork: boolean): string {
+    if (hasWork && workHoldsText(work, isStreaming)) return "";
+    return assistantDisplayText(isStreaming && work ? streamedAnswer(text, work) : text);
+  }
+
+  function setupCard(card: SetupCard): TemplateResult {
+    return html`<qm-onboarding-welcome
+      class="inline-setup"
+      .me=${appState.me}
+      .base=${withBase("")}
+      .widget=${{ apps: "apps", add_to_slack: "slack", link_slack: "slack-account" }[card.kind]}
+      .toolkit=${card.toolkit}
+      @slack-installed=${() => void continueAfterConnection("QM to our Slack workspace")}
+      .returnKey=${`card:${card.callId}`}
+      .setupOnly=${true}
+      .animateWelcome=${false}
+    ></qm-onboarding-welcome>`;
+  }
+
+  function offersModelConnect(message: AgentMessage): boolean {
+    const shown = (workRows.folded.get(message) ?? message) as AssistantWork;
+    if (shown.setupCard !== "model_connect" || readOnly.active()) return false;
+    const latest = chatState.agent?.state.messages.findLast((m) => (m as { role?: string }).role !== "system-note");
+    return latest === (workRows.tails.get(message) ?? message);
+  }
+
+  function turnError(message: AgentMessage, msg: AssistantWork): TemplateResult | typeof nothing {
+    if (msg.stopReason !== "error" || !msg.errorMessage) return nothing;
+    if (msg.setupCard !== "model_connect") return html`<div class="composer-error inline">${msg.errorMessage}</div>`;
+    if (!offersModelConnect(message)) return html`<div class="composer-note inline">${MODEL_BUDGET_SPENT}.</div>`;
+    return html`<div class="settings-card turn-setup-card">
+      <qm-model-connect
+        card
+        @model-connect-ready=${() => void continueAfterConnection("my own AI account")}
+      ></qm-model-connect>
+    </div>`;
+  }
+
+  function assistantText(text: string, body: (text: string) => TemplateResult): TemplateResult[] {
+    const links = text.trim() ? connectorLinksIn(text, location.origin) : [];
+    const shown = links.length ? stripConnectorLinks(text, links) : text;
+    return [...(shown.trim() ? [body(shown)] : []), ...links.map(connectorWidget)];
+  }
+
+  function assistantContent(
+    message: AssistantMessage,
+    isStreaming: boolean,
+    hasWork: boolean,
+    drafts: ReturnType<typeof retractedReplies>,
+  ): TemplateResult {
     const animating = isStreaming && runSlot.stopGeneration !== runSlot.generation;
-    const parts: TemplateResult[] = [];
-    const answered = message.content.some((chunk) => chunk.type === "text" && chunk.text.trim());
-    const finishedWork = isStreaming || !answered ? undefined : (message as AssistantWork).work;
-    if (finishedWork)
-      for (const draft of retractedReplies(finishedWork)) parts.push(retractedRow(draft.reason, draft.text));
+    const parts = drafts.map((draft) => retractedRow(draft.reason, draft.text));
     for (const [chunkIndex, chunk] of message.content.entries()) {
       if (chunk.type === "text") {
         const work = (message as AssistantWork).work;
-        const phase = work ? currentTextPhase(work) : null;
-        const streamingFinal = isStreaming && phase?.phase === "final_answer";
-        const workActive =
-          hasWork && isStreaming && !streamingFinal && (work?.status === "working" || work?.status === "thinking");
-        const text = isStreaming && work ? streamedAnswer(chunk.text, work) : chunk.text;
         const baseline = (message as AssistantWork).streamingBaseline ?? "";
         parts.push(
           ...assistantText(
-            assistantDisplayText(workActive ? "" : text),
-            (message as AssistantWork).persisted ? `reply:${message.timestamp}:${chunkIndex}` : null,
+            replyText(chunk.text, work, isStreaming, hasWork),
             (body) =>
               html`<div class="streaming-text ${animating ? "live-stream" : ""}" dir="auto">
                 ${markdown(body, animating, isStreaming && work ? streamedAnswer(baseline, work) : baseline)}
@@ -2612,10 +2686,13 @@ export function createChatSurface(
     for (const playground of playgroundsIn((message as AssistantWork).work?.activity)) {
       parts.push(playgroundCard(playground));
     }
+    const cards = setupCardsIn((message as AssistantWork).work?.activity);
     const continuing = isStreaming ? undefined : (message as AssistantWork).continuing;
-    if (continuing)
-      parts.push(html`<div class="continuing-note">${icon(RefreshCw, 13)}<span>Continuing: ${continuing}</span></div>`);
-    return parts;
+    return html`${parts}${repeat(cards, (card) => card.callId, setupCard)}${
+      continuing
+        ? html`<div class="continuing-note">${icon(RefreshCw, 13)}<span>Continuing: ${continuing}</span></div>`
+        : nothing
+    }`;
   }
 
   function assistantFileList(files: DeliveredFile[] | undefined): TemplateResult | typeof nothing {
@@ -2663,8 +2740,6 @@ export function createChatSurface(
     return Boolean(work && (workTimeline(work, finalText).length || work.pendingApprovals?.length));
   }
 
-  let readonlyRedraw: (() => void) | null = null;
-
   const bgPanel = {
     requested: null as { sessionId: string | null; threadRef: string | null } | null,
     open: false,
@@ -2698,7 +2773,7 @@ export function createChatSurface(
     bgPanel.output.clear();
     bgPanel.fetchSeq++;
     bgPanel.epoch++;
-    readonlyRedraw = null;
+    readOnly.clear();
   }
 
   function consumeBackgroundPanelRequest(): void {
@@ -2714,7 +2789,7 @@ export function createChatSurface(
     bgPanel.open = true;
     void refreshBackgroundDetail();
     bgPanel.timer = setInterval(() => void backgroundPanelTick(), 2_500);
-    redrawBackgroundPanel();
+    drawActiveChat();
   }
 
   function closeBackgroundPanel(): void {
@@ -2722,17 +2797,12 @@ export function createChatSurface(
     bgPanel.timer = null;
     bgPanel.open = false;
     bgPanel.openJob = null;
-    redrawBackgroundPanel();
+    drawActiveChat();
   }
 
   function toggleBackgroundPanel(): void {
     if (bgPanel.open) closeBackgroundPanel();
     else openBackgroundPanel();
-  }
-
-  function redrawBackgroundPanel(): void {
-    if (readonlyRedraw) readonlyRedraw();
-    else drawActiveChat();
   }
 
   async function refreshBackgroundDetail(): Promise<void> {
@@ -2754,7 +2824,7 @@ export function createChatSurface(
     } finally {
       if (seq === bgPanel.fetchSeq) {
         bgPanel.loading = false;
-        redrawBackgroundPanel();
+        drawActiveChat();
       }
     }
   }
@@ -2774,7 +2844,7 @@ export function createChatSurface(
           (row.crons ?? 0) !== d.crons.length)
       ) {
         await refreshSessions({ silent: true });
-        redrawBackgroundPanel();
+        drawActiveChat();
       }
     }
   }
@@ -2782,7 +2852,7 @@ export function createChatSurface(
   function toggleJobOutput(processId: string): void {
     bgPanel.openJob = bgPanel.openJob === processId ? null : processId;
     if (bgPanel.openJob && !bgPanel.output.has(processId)) void pollJobOutput(processId);
-    redrawBackgroundPanel();
+    drawActiveChat();
   }
 
   async function pollJobOutput(processId: string): Promise<void> {
@@ -2811,7 +2881,7 @@ export function createChatSurface(
       swallow("web-ui: background job output read", e);
     }
     if (epoch !== bgPanel.epoch) return;
-    redrawBackgroundPanel();
+    drawActiveChat();
   }
 
   function timeLeft(expiresAt: number): string {
@@ -2928,8 +2998,11 @@ export function createChatSurface(
     ticking: false,
     rowsRoot: null as string | null,
     rowsTimer: null as ReturnType<typeof setInterval> | null,
-    approvals: new Map<string, PendingApproval[]>(),
-    approvalsKey: "",
+    approvals: [] as PendingApproval[],
+    approvalsFor: null as string | null,
+    approvalsSeen: "",
+    approvalsRead: 0,
+    approvalsShown: 0,
     acknowledged: new Set<string>(
       (() => {
         try {
@@ -2946,6 +3019,12 @@ export function createChatSurface(
     if (subagentUi.rowsTimer) clearInterval(subagentUi.rowsTimer);
     subagentUi.rowsTimer = rootId ? setInterval(() => refreshTree(rootId), SUBAGENT_POLL_MS) : null;
     subagentUi.rowsRoot = rootId;
+  }
+
+  function watchSubagents(rootId: string, rows: readonly SubagentRow[]): void {
+    const mirrored = isReadOnlySlackView() && sessionsState.list.find((s) => s.id === rootId)?.subagents?.running;
+    syncSubagentRowsRefresh(mirrored || rows.some((row) => row.state === "working") ? rootId : null);
+    syncSubagentApprovals(rows);
   }
 
   async function stopSubagent(rootId: string, row: SubagentRow): Promise<void> {
@@ -3001,57 +3080,39 @@ export function createChatSurface(
   }
 
   function syncSubagentApprovals(rows: readonly SubagentRow[]): void {
-    const waiting = rows.filter((row) => row.state === "waiting").map((row) => row.session.id);
-    const key = waiting.join(",");
-    if (key === subagentUi.approvalsKey) return;
-    subagentUi.approvalsKey = key;
-    for (const id of subagentUi.approvals.keys()) if (!waiting.includes(id)) subagentUi.approvals.delete(id);
-    for (const id of waiting)
-      void fetchSessionApprovals(id).then((r) => {
-        if (!subagentUi.approvalsKey.split(",").includes(id)) return;
-        subagentUi.approvals.set(id, r?.approvals ?? []);
-        drawActiveChat();
-      });
+    const asking = rows
+      .flatMap(({ session: { id, workingRun = "", approvals } }) =>
+        approvals ? [`${id}:${workingRun}:${approvals.pending}:${approvals.latestAt}`] : [],
+      )
+      .join();
+    if (asking === subagentUi.approvalsSeen) return;
+    subagentUi.approvalsSeen = asking;
+    reloadSubagentApprovals();
   }
 
-  function resolveSubagentApproval(childId: string, decision: ApprovalDecision): void {
-    if (chatState.resolvingApprovals.has(decision.requestId)) return;
-    chatState.resolvingApprovals.add(decision.requestId);
-    ctx.composer.state.error = "";
-    drawActiveChat();
-    void resolveApproval(decision)
-      .then(() => {
-        subagentUi.approvals.set(
-          childId,
-          (subagentUi.approvals.get(childId) ?? []).filter((a) => a.requestId !== decision.requestId),
-        );
-      })
-      .catch((err: unknown) => {
-        ctx.composer.state.error = errMessage(err, "Could not send the approval.");
-      })
-      .finally(() => {
-        chatState.resolvingApprovals.delete(decision.requestId);
-        subagentUi.approvalsKey = "";
-        void refreshSessions({ silent: true }).finally(() => drawActiveChat());
-      });
+  function reloadSubagentApprovals(): void {
+    const sessionId = chatState.sessionId;
+    if (sessionId) void loadApprovals(sessionId).then(() => drawActiveChat());
   }
 
-  const SUBAGENT_STATE_LABEL: Record<SubagentRow["state"], string> = {
-    working: "working",
-    waiting: "waiting",
-    done: "done",
-    failed: "failed",
-  };
+  async function resolveSubagentApproval(agent: Agent, decision: ApprovalAnswer): Promise<void> {
+    const submitted = await decideInPlace(agent, decision, ({ status }) => {
+      if (status === "gone") ctx.composer.state.error = APPROVAL_GONE_MESSAGE;
+      subagentUi.approvals = subagentUi.approvals.filter((a) => a.requestId !== decision.requestId);
+      subagentUi.approvalsShown = subagentUi.approvalsRead;
+    });
+    if (!submitted || agent !== chatState.agent) return;
+    reloadSubagentApprovals();
+    void refreshSessions({ silent: true }).finally(() => drawActiveChat());
+  }
 
   function subagentRowTpl(rootId: string, row: SubagentRow): TemplateResult {
     const now = Date.now();
     const elapsed = goalElapsedLabel(row.startedAt, row.endedAt ?? now);
-    const approvals = unresolvedApprovals(subagentUi.approvals.get(row.session.id) ?? []);
     const title = row.session.title?.trim() || "Subagent";
     return html`<div class="subagent-row ${row.state}" style=${`--subagent-depth:${row.depth - 1}`}>
       <button type="button" class="subagent-row-head" @click=${() => void openSessionById(row.session.id)}>
         ${row.state === "working" ? workingMark() : nothing}
-        ${row.state === "waiting" ? html`<span class="awaiting-dot" aria-hidden="true"></span>` : nothing}
         ${row.state === "failed" ? html`<span class="subagent-failed-mark">${icon(TriangleAlert, 12)}</span>` : nothing}
         <span class="subagent-row-title" dir="auto">${title}</span>
         ${
@@ -3059,9 +3120,7 @@ export function createChatSurface(
             ? html`<span class="subagent-row-purpose" dir="auto">${row.session.purpose}</span>`
             : nothing
         }
-        <span class="subagent-row-meta"
-          >${row.state === "working" ? elapsed : `${SUBAGENT_STATE_LABEL[row.state]} · ${elapsed}`}</span
-        >
+        <span class="subagent-row-meta">${row.state === "working" ? elapsed : `${row.state} · ${elapsed}`}</span>
       </button>
       ${
         row.state === "failed"
@@ -3071,13 +3130,6 @@ export function createChatSurface(
           : nothing
       }
       ${subagentStopTpl(rootId, row)}
-      ${
-        approvals.length
-          ? ctx.composer.composerApprovalPanel(approvals, (decision) =>
-              resolveSubagentApproval(row.session.id, decision),
-            )
-          : nothing
-      }
     </div>`;
   }
 
@@ -3087,15 +3139,15 @@ export function createChatSurface(
       syncSubagentRowsRefresh(null);
       return nothing;
     }
-    const rows = visibleSubagents(subagentRows(sessionsState.list, rootId), subagentUi.acknowledged);
-    syncSubagentRowsRefresh(rows.some((row) => row.state === "working") ? rootId : null);
+    const all = subagentRows(sessionsState.list, rootId);
+    const rows = visibleSubagents(all, subagentUi.acknowledged);
+    watchSubagents(rootId, all);
     pruneSubagentStops(rows);
-    syncSubagentApprovals(rows);
     subagentUi.ticking = rows.some((row) => row.state === "working" || row.state === "waiting");
     syncWorkTicker();
     if (!rows.length) return nothing;
     const single = rows.length === 1;
-    const expanded = single || subagentUi.expanded || rows.some((row) => row.state === "waiting");
+    const expanded = single || subagentUi.expanded;
     const failed = rows.some((row) => row.state === "failed");
     return html`
       <section class="bg-activity subagent-activity ${expanded ? "expanded" : ""} ${failed ? "has-failed" : ""}">
@@ -3162,7 +3214,7 @@ export function createChatSurface(
     }
   }
 
-  function goalStrip(agent: Agent): TemplateResult | typeof nothing {
+  function goalStrip(agent: Agent, opts?: { readOnly?: boolean }): TemplateResult | typeof nothing {
     const messages = visibleMessages(agent);
     const goal = currentGoal();
     if (!goal) return nothing;
@@ -3174,10 +3226,11 @@ export function createChatSurface(
     let title = "Goal";
     if (paused) title = "Goal paused";
     else if (agent.state.isStreaming) title = "Pursuing goal";
+    const readOnly = opts?.readOnly === true;
     return html`
       <section class="goal-strip ${paused ? "paused" : ""}" aria-live="polite" title=${goal.objective}>
         ${
-          agent.state.isStreaming
+          readOnly || agent.state.isStreaming
             ? html`<span class="goal-strip-icon">${icon(paused ? Pause : Target, 13)}</span>`
             : html`<button
                 type="button"
@@ -3193,18 +3246,49 @@ export function createChatSurface(
         <span class="goal-strip-title">${title}</span>
         <span class="goal-strip-objective" dir="auto">${goalObjectiveLabel(goal.objective)}</span>
         <span class="goal-strip-meta">${goalWorkedLabel(workedMs, goal.floor)}</span>
-        <button
-          type="button"
-          class="chip-x"
-          aria-label="Cancel goal"
-          ${tip("Cancel goal")}
-          ?disabled=${cancelling || goalResumes.has(key)}
-          @click=${() => void cancelGoal(agent, goal)}
-        >
-          ${icon(X, 13)}
-        </button>
+        ${
+          readOnly
+            ? nothing
+            : html`<button
+                type="button"
+                class="chip-x"
+                aria-label="Cancel goal"
+                ${tip("Cancel goal")}
+                ?disabled=${cancelling || goalResumes.has(key)}
+                @click=${() => void cancelGoal(agent, goal)}
+              >
+                ${icon(X, 13)}
+              </button>`
+        }
       </section>
     `;
+  }
+
+  function slackBranchFooter(roSession: CoreSession, agent: Agent): TemplateResult | typeof nothing {
+    if (!isReadOnlySlackView()) return nothing;
+    const branch = slackBranchStatus(sessionsState.list, roSession.id);
+    if (!branch || agent.state.isStreaming) return nothing;
+    return html`<article class="message-row assistant-row continued-row">
+      <div class="assistant-body">
+        <div class="slack-work">
+          <button
+            type="button"
+            class="live-work-line"
+            aria-live="polite"
+            ${tip("Open the subagent doing this work")}
+            @click=${() => void openSessionById(branch.sessionId)}
+          >
+            ${workingMark()}<span class="live-work-label" dir="auto">${branch.label}</span>${icon(ChevronRight, 14)}
+          </button>
+        </div>
+      </div>
+    </article>`;
+  }
+
+  function drawnWork(work: WorkBlock): WorkBlock {
+    for (const [shown, tail] of workRows.tails)
+      if ((tail as AssistantWork).work === work) return workRows.folded.get(shown)?.work ?? work;
+    return work;
   }
 
   function liveWorkStatus(agent: Agent): TemplateResult | typeof nothing {
@@ -3212,11 +3296,11 @@ export function createChatSurface(
     const work = chatState.liveWork ?? { status: "thinking", activity: [] };
     const streaming = agent.state.streamingMessage as AssistantWork | undefined;
     if (runSlot.stopGeneration === runSlot.generation)
-      return shouldShowWork(streaming?.work ?? work, "")
+      return shouldShowWork(drawnWork(streaming?.work ?? work), "")
         ? nothing
         : html`<div class="stopped-head" role="status">Stopping…</div>`;
     if (work.status !== "thinking" && work.status !== "working") return nothing;
-    if (currentTextPhase(work)?.phase === "final_answer" || shouldShowWork(work, "")) return nothing;
+    if (currentTextPhase(work)?.phase === "final_answer" || shouldShowWork(drawnWork(work), "")) return nothing;
     if (streaming && streaming.work === work && preStepWork(work)) return nothing;
     const summary = liveWorkSummary(work);
     const expandable = Boolean(summary?.detail);
@@ -3254,7 +3338,7 @@ export function createChatSurface(
       const active = activeToolRow(work);
       const call = toolBody(active?.call);
       const tool = active?.call?.tool ?? "";
-      const verb = active ? (TOOL_META[toolCategory(active.call?.tool ?? null, call)] ?? UNKNOWN_TOOL).active : null;
+      const verb = active ? toolMeta(active.call?.tool ?? null, call).active : null;
       return {
         icon: RefreshCw,
         label: verb ? `${verb} interrupted, resuming…` : "Interrupted, resuming…",
@@ -3278,7 +3362,7 @@ export function createChatSurface(
     const call = toolBody(row.call);
     const result = toolBody(row.result);
     const tool = rowTool(row) ?? "unknown";
-    const meta = TOOL_META[toolCategory(rowTool(row), rowArgs(row))] ?? UNKNOWN_TOOL;
+    const meta = toolMeta(rowTool(row), rowArgs(row));
     const secs = elapsedSeconds(row.call?.createdAt) || workSeconds(work);
     const posting = postSpeechText(row, true);
     if (posting) {
@@ -3314,7 +3398,7 @@ export function createChatSurface(
   }
 
   function preStepHead(work: WorkBlock): TemplateResult {
-    const step = { icon: Brain, label: "Thinking" };
+    const step = THINKING_STEP;
     liveStepLine.track(step);
     return html`<details class="work work-fold work-${work.status} work-prestep">
       <summary class="work-head">${liveStepLine.line(step, step.label, true, liveWorkDuration(work))}</summary>
@@ -3323,7 +3407,6 @@ export function createChatSurface(
 
   function timelineKey(item: TimelineItem): string {
     if (item.kind === "tool") return `tool:${item.row.call?.seq ?? item.row.result?.seq ?? item.row.approval?.seq}`;
-    if (item.kind === "approval") return `approval:${item.approval.requestId}`;
     if (item.kind === "thinking") return `thinking:${item.step ?? item.seq}`;
     return `${item.kind}:${item.item.seq}`;
   }
@@ -3335,36 +3418,34 @@ export function createChatSurface(
     baseline: string,
     stopped = false,
   ): TemplateResult {
-    const active =
-      isStreaming &&
-      currentTextPhase(work)?.phase !== "final_answer" &&
-      (work.status === "working" || work.status === "thinking");
-    const segments = workTimelineSegments(workTimeline(work, active ? "" : text));
+    const active = workHoldsText(work, isStreaming);
+    const parts = (of: WorkBlock): TimelineItem[][] =>
+      workTimelineSegments(workTimeline(of, active ? "" : text), versions.inlined);
+    const segments = parts(work);
+    const liveRun = active && chatState.liveWork && chatState.liveWork !== work ? parts(chatState.liveWork) : segments;
+    const isStep = (item: TimelineItem): boolean => item.kind !== "tool" || postSpeechText(item.row) === null;
     return html`${segments.map((segment, index) => {
-      const steer = segment[0];
-      if (steer?.kind === "steer") return renderTimelineItem(steer, work);
-      if (steer?.kind === "text") return renderTimelineItem(steer, work);
+      if (breaksWork(segment[0], versions.inlined)) return renderTimelineItem(segment[0]!, work);
       const last = index === segments.length - 1;
       const replies: TemplateResult[] = [];
       const timeline = segment.filter((item) => {
         if (item.kind !== "tool") return true;
         const speech = postSpeechText(item.row);
         if (speech === null) return true;
-        replies.push(spokenText(speech, `reply:${item.row.result?.createdAt}:0`, "streaming-text"));
+        replies.push(spokenText(speech, "streaming-text"));
         return false;
       });
       const tail = active && last ? streamedAnswer(text, work) : "";
-      const liveTail = active && last && !tail.trim() ? timeline.at(-1) : undefined;
+      const liveSteps = last && liveRun !== segments ? liveRun.at(-1)!.filter(isStep) : timeline;
+      const liveTail = active && last && !tail.trim() ? liveSteps.at(-1) : undefined;
       const liveItem = liveTail?.kind === "thinking" ? timelineKey(liveTail) : undefined;
       const stopping = isStreaming && runSlot.stopGeneration === runSlot.generation;
       const ending = last && (stopped || stopping);
       const animating = active && last && !stopping;
       const live = active && last && !work.stale && !work.pendingApprovals?.length;
       const oneStep = live && !stopping;
-      const step = oneStep
-        ? (currentStep(timeline, work, (tool, payload) => TOOL_META[toolCategory(tool, payload)] ?? UNKNOWN_TOOL) ??
-          checkedReplyStep(segments[index - 1]?.[0]))
-        : null;
+      let step = oneStep && preStepWork(chatState.liveWork) ? THINKING_STEP : null;
+      if (oneStep && !step) step = currentStep(liveSteps, work, toolMeta) ?? checkedReplyStep(liveRun.at(-2)?.[0]);
       let label = last ? workLabel(work) : "Worked";
       if (step) label = step.label;
       if (stopping && last) label = "Stopping…";
@@ -3439,7 +3520,6 @@ export function createChatSurface(
       const said = tail.trim()
         ? assistantText(
             tail,
-            null,
             (body) =>
               html`<div class="work-said streaming-text ${animating ? "live-stream" : ""}" dir="auto">
                 ${markdown(body, animating, streamedAnswer(baseline, work))}
@@ -3448,46 +3528,6 @@ export function createChatSurface(
         : nothing;
       return html`${fold}${said}${replies}`;
     })}`;
-  }
-
-  function approvalSummaryView(a: PendingApproval, expanded = false): TemplateResult {
-    const summary = firstLine(a.command, 80);
-    const truncated = a.command.includes("\n") || a.command.length > 80;
-    return html`
-      <div class="approval-head">
-        <span class="approval-title">Approval needed</span>
-        ${a.reason ? html`<span class="approval-reason-badge">${a.reason}</span>` : nothing}
-      </div>
-      ${a.summary ? html`<div class="approval-summary-line">${a.summary}</div>` : nothing}
-      ${a.purpose ? html`<div class="approval-why"><span class="approval-why-label">Why</span>${a.purpose}</div>` : nothing}
-      ${
-        expanded
-          ? html`<code class="approval-cmd approval-cmd-full">${a.command}</code>`
-          : html`<code class="approval-summary" ${tip(a.command)}>${summary}</code>`
-      }
-      ${
-        a.matched
-          ? html`<div class="approval-match">
-              <span class="approval-match-label">Triggered by</span
-              ><code class="approval-match-snippet">${a.matched}</code>
-            </div>`
-          : nothing
-      }
-      ${
-        !expanded && truncated
-          ? html`<details class="approval-full">
-              <summary>Show full command</summary>
-              <code class="approval-cmd">${a.command}</code>
-            </details>`
-          : nothing
-      }
-    `;
-  }
-
-  function approvalMarker(a: PendingApproval): TemplateResult {
-    return html`<div class="approval-card inline-approval-marker">
-      <div class="approval-text">${approvalSummaryView(a)}</div>
-    </div>`;
   }
 
   function waitingSteerRows(agent: Agent): TemplateResult[] {
@@ -3541,7 +3581,6 @@ export function createChatSurface(
       const reason = retractedReason(item.item);
       return reason ? retractedRow(reason, item.item.text ?? "") : interimReply(item.item);
     }
-    if (item.kind === "approval") return approvalMarker(item.approval);
     return toolRow(item.row, work, status, stale);
   }
 
@@ -3556,15 +3595,11 @@ export function createChatSurface(
   }
 
   function interimReply(item: Item): TemplateResult {
-    return spokenText(item.text ?? "", `said:text:${item.seq}`, "work-said streaming-text");
+    return spokenText(item.text ?? "", "work-said streaming-text");
   }
 
-  function spokenText(text: string, returnKey: string, className: string): TemplateResult {
-    return html`${assistantText(
-      text,
-      returnKey,
-      (body) => html`<div class=${className} dir="auto">${markdown(body)}</div>`,
-    )}`;
+  function spokenText(text: string, className: string): TemplateResult {
+    return html`${assistantText(text, (body) => html`<div class=${className} dir="auto">${markdown(body)}</div>`)}`;
   }
 
   const TOOL_META: Record<string, { icon: IconNode; active: string; attempted: string }> = {
@@ -3587,6 +3622,8 @@ export function createChatSurface(
     },
   };
   const UNKNOWN_TOOL = { icon: Wrench, active: "Working", attempted: "Tried step" };
+  const toolMeta = (tool: string | null, payload: ToolPayload) =>
+    TOOL_META[toolCategory(tool, payload)] ?? UNKNOWN_TOOL;
 
   function toolName(tool: string): string {
     const parts = tool.split(/__|[/:.]/).filter(Boolean);
@@ -3731,10 +3768,19 @@ export function createChatSurface(
 
   function toolPayloadCard(label: string | null, text: string, loadFull?: () => void): TemplateResult | typeof nothing {
     if (!text) return nothing;
+    const name = label?.toLowerCase() ?? "command";
+    const oversized = text.length > INLINE_PAYLOAD_CHARS;
+    let foot: TemplateResult | typeof nothing = nothing;
+    if (loadFull)
+      foot = html`<button class="show-full-btn" type="button" @click=${loadFull}>Show full ${name}</button>`;
+    else if (oversized)
+      foot = html`<button class="show-full-btn" type="button" @click=${() => downloadText(`${name}.txt`, text)}>
+        Download full ${name}
+      </button>`;
     return html`<div class="tool-payload-card">
       ${label ? html`<div class="tool-payload-label">${label}</div>` : nothing}
-      <pre class="tool-payload-body">${text}</pre>
-      ${loadFull ? html`<div class="code-card-foot"><button class="show-full-btn" type="button" @click=${loadFull}>Show full ${label?.toLowerCase() ?? "command"}</button></div>` : nothing}
+      <pre class="tool-payload-body">${oversized ? text.slice(0, INLINE_PAYLOAD_CHARS) : text}</pre>
+      ${foot === nothing ? nothing : html`<div class="code-card-foot">${foot}</div>`}
     </div>`;
   }
 
@@ -3757,32 +3803,28 @@ export function createChatSurface(
 
   function toolRow(row: ToolRowModel, work: WorkBlock, status: WorkBlock["status"], stale = false): TemplateResult {
     if (row.approval) {
-      const p = toolBody(row.approval);
       return html`<div class="tool-row tool-approval">
         <span class="tool-icon">${icon(Wrench, 13)}</span>
-        <span class="tool-label"
-          >Approval
-          needed${p.reason ? html` <span class="tool-detail">${firstLine(p.reason, 90)}</span>` : nothing}</span
-        >
+        <span class="tool-label">Approval needed</span>
       </div>`;
     }
     const call = toolBody(row.call);
     const result = toolBody(row.result);
     const tool = rowTool(row) ?? "unknown";
-    const knownMeta = TOOL_META[toolCategory(tool, rowArgs(row))];
-    const meta = knownMeta ?? UNKNOWN_TOOL;
+    const meta = toolMeta(tool, rowArgs(row));
+    const knownMeta = meta !== UNKNOWN_TOOL;
     const name = toolName(tool) || "Tool";
     const kind = toolRowKind(row, status);
     let label = knownMeta ? meta.attempted : `Tried ${name}`;
-    if (kind === "approval") label = row.pending ? "Approval needed" : "Approval requested";
+    if (kind === "approval")
+      label = `${row.pending ? "Waiting for approval" : "Approval requested"}${row.waiting && row.waiting > 1 ? ` · ${row.waiting} calls` : ""}`;
     else if (kind === "running") {
       const active = knownMeta ? meta.active : name;
       label = stale ? `${active} — interrupted` : active;
     } else if (kind === "ok") label = knownMeta ? meta.active : name;
     else if (kind === "failed") label = `Failed ${name}`;
     let why = "";
-    if (kind === "approval") why = firstLine(result.reason ?? "", 90);
-    else if (kind === "failed") why = firstLine(result.error ?? result.reason ?? "", 90);
+    if (kind === "failed") why = firstLine(result.error ?? result.reason ?? "", 90);
     const base = kind === "approval" ? "" : toolDetail(tool, call, result);
     const attempts = row.attempts && row.attempts > 1 ? `${row.attempts} attempts` : "";
     const detail = [base, why, attempts].filter(Boolean).join(" · ");
@@ -3823,11 +3865,6 @@ export function createChatSurface(
     </details>`;
   }
 
-  function redrawTranscript(): void {
-    if (readonlyRedraw) readonlyRedraw();
-    else drawActiveChat();
-  }
-
   async function loadFullItem(work: WorkBlock, item: Item): Promise<void> {
     const sessionId = chatState.sessionId;
     if (!sessionId || !item.truncated) return;
@@ -3837,16 +3874,11 @@ export function createChatSurface(
     } catch (err) {
       ctx.composer.state.error = errMessage(err, "Couldn't load the full output.");
     }
-    redrawTranscript();
+    drawActiveChat();
   }
 
   function fileChip(name: string, size?: number, href?: string, mimetype?: string): TemplateResult {
     return chipBadge(Paperclip, name, size, href, false, mimetype);
-  }
-
-  function inlineHtmlName(name?: string, mimeType?: string): boolean {
-    if (mimeType?.split(";", 1)[0]?.trim().toLowerCase() === "text/html") return true;
-    return /\.html?$/i.test(name ?? "");
   }
 
   function imageChip(name: string, size?: number, href?: string): TemplateResult {
@@ -3984,7 +4016,7 @@ export function createChatSurface(
     }
     if (a.mimeType?.startsWith("image/"))
       return chipBadge(FileImage, a.fileName, a.size, artifactHref ?? localContentUrl(a), true);
-    if (inlineHtmlName(a.fileName, a.mimeType)) {
+    if (filePreviewKind(a.fileName, a.mimeType) === "html") {
       let src = artifactHref;
       if (!src && a.content) {
         src = dataUrl(a.content, "text/html");
@@ -4011,7 +4043,8 @@ export function createChatSurface(
     if (!file.artifactId) return fileChip(file.name, file.sizeBytes);
     const href = fileContentUrl(file.artifactId, file.name);
     if (file.mimetype?.startsWith("image/")) return imageChip(file.name, file.sizeBytes, href);
-    if (inlineHtmlName(file.name, file.mimetype)) return htmlPreviewCard(file.name, href, file.sizeBytes, href);
+    if (filePreviewKind(file.name, file.mimetype) === "html")
+      return htmlPreviewCard(file.name, href, file.sizeBytes, href);
     return fileChip(file.name, file.sizeBytes, href, file.mimetype);
   }
 
@@ -4057,39 +4090,38 @@ export function createChatSurface(
     turnRuntime,
     newChat,
     newTemporaryChat,
+    armFireAndForget,
     teardown: teardownActiveChat,
     resetChatState,
     mountContinuable,
     mountReadOnly,
     attachApprovalsWhenLoaded,
     mountLoadingPane,
+    mountMeeting,
     mountLoadError,
     scrollToBottom,
+    holdTranscript: (element) => transcriptViewport.hold(element),
     revealEntry: (seq: number) => {
+      if (transcriptViewport.reveal(seq)) drawActiveChat();
       if (chatState.inheritedMessages.some((message) => messageEntrySeqs(message).includes(seq))) {
         chatState.inheritedExpanded = true;
-        if (readonlyRedraw) readonlyRedraw();
-        else drawActiveChat();
+        drawActiveChat();
       }
       const host = chatState.host ?? ctx.container()?.querySelector<HTMLElement>(".custom-chat");
       transcriptViewport.cancelFollow();
       const found = host ? highlightMessage(host, seq) : false;
       if (!found) {
         ctx.composer.state.error = "The linked message is unavailable or isn't visible in this conversation.";
-        if (readonlyRedraw) readonlyRedraw();
-        else drawActiveChat();
+        drawActiveChat();
       }
       return found;
     },
     drawActiveChat,
     setTranscriptWindow,
-    setPins,
-    setGoal,
-    setTurnRuntime,
     requestBackgroundPanel,
     activePendingApprovals,
+    decidedTogether,
     resolveCommandApproval,
-    approvalSummaryView,
     notePendingSessionOnSend,
     syncPaneState: postCurrentPaneState,
     onDelivery,

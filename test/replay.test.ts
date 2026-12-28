@@ -2,13 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   AGENT_OPENED_TEXT,
-  INTERRUPTED_TOOL_RESULT,
   recordedMessageTimestamps,
   reconstructMessagesFromHistory,
   renderOverheard,
   seedPriorTurns,
   selectOverheardToImport,
 } from "../src/agent/replay.ts";
+import { INTERRUPTED_TOOL_RESULT } from "../src/agent/context-compaction.ts";
 import type { ConversationTurn, OverheardMessage } from "../src/types.ts";
 import { type Item, type NewItem, storedItem } from "../src/sessions/items.ts";
 
@@ -770,4 +770,14 @@ test("a scheduled task's post replays as a tagged message, never merged into the
       ["user", '<message from="agent" via="cron">live check 2</message>'],
     ],
   );
+});
+
+test("a replayed tool result keeps the instruction files it attached", () => {
+  const guides = ["/repo/AGENTS.md sha256:0123456789ab"];
+  const msgs = reconstructMessagesFromHistory([
+    at({ kind: "UserMessage", text: "fix it" }, 1),
+    at({ kind: "ToolCall", callId: "c1", tool: "read", body: { path: "/repo/a.ts" } }, 2),
+    at({ kind: "ToolResult", callId: "c1", tool: "read", text: "1\tx", body: { guides } }, 3),
+  ]);
+  assert.deepEqual((msgs[2] as { details?: unknown }).details, { guides });
 });

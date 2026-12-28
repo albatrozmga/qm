@@ -3,8 +3,9 @@ import { errMessage, swallowAs } from "../util/errors.ts";
 import { attachmentList, logAttachmentFailure } from "../surfaces/attachments.ts";
 import {
   type PostMessageArgs,
+  type SurfaceMessageReader,
   batchPostMessageArgs,
-  botIdentityArgs,
+  personaContinues,
   plainContext,
   postWithVerify,
   resolveReactionTargets,
@@ -16,6 +17,7 @@ import {
 } from "./lib.ts";
 import { applyAndLogReactions, cleanAgentReplyForSlack, updateSlackMessage } from "./messaging.ts";
 import { escapeSlackText } from "./mrkdwn.ts";
+import type { SlackStatusCard } from "./session-status.ts";
 
 const noticeBlocks = (text: string): Array<Record<string, unknown>> => [
   { type: "context", elements: [{ type: "mrkdwn", text }] },
@@ -30,23 +32,38 @@ export function createSlackTurnTransport(at: {
   triggerTs: string;
   threadTs: string | undefined;
   reactable(): ReadonlySet<string>;
-  webUiPublicUrl?: string;
+  chatWebUrl?: string;
+  appPersonaId: string | undefined;
+  readSurfaceMessages?: SurfaceMessageReader;
   onEngaged?: (runId: string, channel: string, threadTs?: string) => void;
   onSettled?: () => void;
+  card?: (channel: string, threadTs: string) => Pick<SlackStatusCard, "posted"> | undefined;
 }): SurfaceTransport {
   const { client, channel, threadTs } = at;
   const notices = new Set<string>();
 
   const post: SurfaceTransport["post"] = async (msg, opts = {}) => {
-    const baseOpts = { threadOnly: at.kind === "channel", unfurlLinks: false, persona: opts.persona };
+    const baseOpts = {
+      threadOnly: at.kind === "channel",
+      unfurlLinks: false,
+      persona: opts.persona,
+      appPersonaId: at.appPersonaId,
+    };
     const args: PostMessageArgs = opts.notice
       ? { ...slackReplyArgs(channel, msg, threadTs, baseOpts), blocks: noticeBlocks(msg) }
       : slackPersonaReplyArgs(channel, msg, threadTs, {
           ...baseOpts,
-          webUiPublicUrl: at.webUiPublicUrl,
+          chatWebUrl: at.chatWebUrl,
           ...(opts.note ? { footer: [plainContext(opts.note)] } : {}),
+          hideOrigin: await personaContinues(at.readSurfaceMessages, { channel, threadTs }, opts.persona),
         });
-    if (opts.idempotencyKey) return (await postWithVerify(client, args, opts.idempotencyKey)).ts;
+    if (opts.idempotencyKey) {
+      const posted = await postWithVerify(client, args, opts.idempotencyKey);
+      const blocks = args.blocks as Record<string, unknown>[] | undefined;
+      if (opts.runId && threadTs && posted.ts && !posted.parts)
+        void at.card?.(channel, threadTs)?.posted({ text: msg, ...(blocks ? { blocks } : {}) }, posted.ts, opts.runId);
+      return posted.ts;
+    }
     let firstTs: string | undefined;
     for (const [i, batch] of batchPostMessageArgs(args).entries()) {
       const ts = (await client.chat.postMessage(batch)).ts as string | undefined;
@@ -74,7 +91,7 @@ export function createSlackTurnTransport(at: {
     },
     async edit(ref, text) {
       if (!notices.has(ref)) await updateSlackMessage(client, channel, ref, text);
-      else await client.chat.update({ channel, ts: ref, text, blocks: noticeBlocks(text), ...botIdentityArgs() });
+      else await client.chat.update({ channel, ts: ref, text, blocks: noticeBlocks(text) });
     },
     remove: (ref) => client.chat.delete({ channel, ts: ref }).then(() => {}),
     react: (ref, name, on) => client.reactions[on ? "add" : "remove"]({ channel, timestamp: ref, name }).then(() => {}),

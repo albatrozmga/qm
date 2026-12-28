@@ -33,13 +33,13 @@ function tokens(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
-function price(value: unknown): number | undefined {
+function perMillionTokens(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && Number.isFinite(value * 1_000_000)
     ? value * 1_000_000
     : undefined;
 }
 
-function completionsThinkingLevels(value: unknown): GatewayModel["thinkingLevelMap"] {
+function advertisedThinkingLevels(value: unknown): GatewayModel["thinkingLevelMap"] {
   if (!Array.isArray(value) || value.length === 0) return undefined;
   return Object.fromEntries(REASONING_LEVELS.map((level) => [level, value.includes(level) ? level : null]));
 }
@@ -59,8 +59,8 @@ function parseModel(value: unknown, allowed: Set<string>, baseUrl: string): Gate
   if (info.mode !== "chat" || info.supports_function_calling !== true) return undefined;
   const contextWindow = tokens(info.max_input_tokens);
   const reportedMaxTokens = tokens(info.max_output_tokens);
-  const input = price(info.input_cost_per_token);
-  const output = price(info.output_cost_per_token);
+  const input = perMillionTokens(info.input_cost_per_token);
+  const output = perMillionTokens(info.output_cost_per_token);
   if (!contextWindow || !reportedMaxTokens || input === undefined || output === undefined) return undefined;
   const maxTokens =
     reportedMaxTokens < contextWindow
@@ -77,8 +77,9 @@ function parseModel(value: unknown, allowed: Set<string>, baseUrl: string): Gate
   if (anthropic) api = "anthropic-messages";
   else if (openai) api = "openai-responses";
   const reasoning = info.supports_reasoning === true;
+  const adaptive = anthropic && info.supports_adaptive_thinking === true;
   const thinkingLevelMap =
-    reasoning && api === "openai-completions" ? completionsThinkingLevels(info.supported_reasoning_efforts) : undefined;
+    reasoning && (!anthropic || adaptive) ? advertisedThinkingLevels(info.supported_reasoning_efforts) : undefined;
   let documentInput: GatewayModel["documentInput"];
   if (openai) documentInput = "files";
   else if (pdf) documentInput = "pdf";
@@ -98,15 +99,15 @@ function parseModel(value: unknown, allowed: Set<string>, baseUrl: string): Gate
     cost: {
       input,
       output,
-      cacheRead: price(info.cache_read_input_token_cost) ?? input,
-      cacheWrite: price(info.cache_creation_input_token_cost) ?? input,
+      cacheRead: perMillionTokens(info.cache_read_input_token_cost) ?? input,
+      cacheWrite: perMillionTokens(info.cache_creation_input_token_cost) ?? input,
     },
     compat: {
       supportsDeveloperRole: false,
       supportsStore: false,
       supportsStrictMode: false,
       supportsStrictTools: false,
-      forceAdaptiveThinking: anthropic && info.supports_adaptive_thinking === true,
+      forceAdaptiveThinking: adaptive,
       supportsLongCacheRetention: false,
       supportsReasoningEffort:
         Array.isArray(info.supported_openai_params) && info.supported_openai_params.includes("reasoning_effort"),

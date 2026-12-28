@@ -72,6 +72,7 @@ interface E2bCreateOpts {
   autoPause?: boolean;
   autoResume?: boolean;
   fromSnapshot?: string;
+  template?: string;
 }
 
 export interface E2bClient {
@@ -231,7 +232,13 @@ export function createSdkE2bClient(opts: SdkE2bClientOptions): E2bClient {
           throw err;
         }
         try {
-          return commandResultFrom(await handle.wait()) ?? { stdout: "", stderr: "", exitCode: -1 };
+          const done = await handle.wait();
+          const result = commandResultFrom(done);
+          if (!result)
+            throw new Error(
+              `e2b command returned no exit code: got ${done && typeof done === "object" ? `{${Object.keys(done).join(", ")}}` : typeof done}`,
+            );
+          return result;
         } catch (err) {
           const asResult = commandResultFrom(err);
           if (asResult) return asResult;
@@ -315,7 +322,7 @@ export function createSdkE2bClient(opts: SdkE2bClientOptions): E2bClient {
     async create(createOpts): Promise<E2bSession> {
       const lib = await loadSdk();
       const timeoutMs = Math.min(maxLifetimeMs, createOpts.timeoutMs ?? sandboxTtlMs);
-      const sbx = await lib.Sandbox.create(createOpts.fromSnapshot ?? templateId, {
+      const sbx = await lib.Sandbox.create(createOpts.fromSnapshot ?? createOpts.template ?? templateId, {
         ...common,
         timeoutMs,
         metadata: createOpts.metadata,

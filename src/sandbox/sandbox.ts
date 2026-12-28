@@ -13,6 +13,7 @@ export interface SandboxHandle {
   scratch?: boolean;
   backend?: string;
   scopeId?: string;
+  runId?: string;
 }
 
 export class SandboxProvisionCleanupError extends AggregateError {
@@ -68,10 +69,15 @@ export interface AgentComputerProfile {
   writablePersistence: WritablePersistence;
   processSessions: boolean;
   parksOnTeardown?: boolean;
+  suspendsAfterIdleMs?: number;
+  actsAsCreator?: boolean;
+  internalOnly?: boolean;
   egressEnforcement?: EgressEnforcement;
   spec?: AgentComputerSpec;
   sizesMemory?: boolean;
 }
+
+export type ImageFor = (scopeId: string) => Promise<string | undefined>;
 
 export function effectiveEgressEnforcement(
   profile: AgentComputerProfile,
@@ -183,13 +189,6 @@ export interface ComputerStatus {
   guestResponsive: boolean;
   probeError?: string;
   load?: LoadSample;
-}
-
-export type ComputerVerdict = "ok" | "wedged" | "down";
-
-export function computerVerdict(s: ComputerStatus): ComputerVerdict {
-  if (s.guestResponsive || s.lifecycleState === "paused") return "ok";
-  return s.provisioned ? "wedged" : "down";
 }
 
 export interface StageOptions {

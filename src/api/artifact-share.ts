@@ -1,13 +1,23 @@
 import type { DeployAccessErrorCode } from "../deploy/deploy-service.ts";
 import type { AppInvitation } from "../deploy/email-access.ts";
 import { validEmail } from "../identity/external-members.ts";
+import { swallowAs } from "../util/errors.ts";
 import { orgId as configOrgId } from "../config.ts";
-import { isSharedScope, parseScopeId, scopeId, type Permission, type ScopeId, type ScopeKind } from "../types.ts";
+import {
+  canonicalScopeId,
+  isSharedScope,
+  parseScopeId,
+  scopeId,
+  scopeLabel,
+  type Permission,
+  type ScopeId,
+  type ScopeKind,
+} from "../types.ts";
 import type { ResourceKind } from "../acl/resource-ref.ts";
-import type { RecipientResolution } from "../directory/directory-store.ts";
+import type { DirectoryMember, RecipientResolution } from "../directory/directory-store.ts";
 
-export const SHARED_SKILL_TRIGGER_REFUSAL =
-  "a skill in a shared scope can only be changed by a person, not an automated trigger";
+export const SHARED_SKILL_REFUSAL =
+  "a skill in a shared scope can only be changed on a turn that carries a person's authority";
 
 export function isMultiMemberSkillScope(scope: ScopeId): boolean {
   return isSharedScope(scope) || parseScopeId(scope).kind === "team";
@@ -27,24 +37,29 @@ export function authorPublishesSkill(scope: ScopeId): boolean {
   return kind !== null && AUTHOR_PUBLISHED_SKILL_KINDS[kind];
 }
 
-export function triggerBlocksSharedSkill(homeScope: ScopeId, liveActor: boolean): boolean {
-  return isMultiMemberSkillScope(homeScope) && !liveActor;
+export interface SkillEditor {
+  personAuthority?: boolean;
+  botActor?: boolean;
 }
 
-export function livePersonCapability(
-  c: { liveActor?: boolean; liveAuthor?: boolean; botActor?: boolean } | undefined,
-): boolean {
-  return c?.botActor !== true && (c?.liveAuthor === true || c?.liveActor === true);
+export function sharedSkillRefused(homeScope: ScopeId, editor: SkillEditor | undefined): boolean {
+  return isMultiMemberSkillScope(homeScope) && !carriesPersonAuthority(editor);
 }
 
-export function personAtKeyboard(
-  c: { liveActor?: boolean; liveAuthor?: boolean; botActor?: boolean; triggered?: boolean } | undefined,
-): boolean {
-  return livePersonCapability(c) && c?.triggered !== true;
+export function carriesPersonAuthority(c: { personAuthority?: boolean; botActor?: boolean } | undefined): boolean {
+  return c?.botActor !== true && c?.personAuthority === true;
 }
 
-export const ARTIFACT_TYPES = ["file", "skill", "deploy", "cron"] as const;
+export const ARTIFACT_TYPES = ["file", "skill", "deploy", "cron", "meeting"] as const;
 export type ArtifactType = (typeof ARTIFACT_TYPES)[number] & ResourceKind;
+
+export const ARTIFACT_NOUN: Record<ArtifactType, string> = {
+  file: "file",
+  skill: "skill",
+  deploy: "app",
+  cron: "cron",
+  meeting: "meeting",
+};
 
 export function isArtifactType(s: string): s is ArtifactType {
   return (ARTIFACT_TYPES as readonly string[]).includes(s);
@@ -57,7 +72,10 @@ export type ResolvedShareTarget =
   | { kind: "invalid"; message: string };
 
 export async function resolveShareTarget(
-  app: { resolveRecipient(recipient: string): Promise<RecipientResolution> },
+  app: {
+    resolveRecipient(recipient: string): Promise<RecipientResolution>;
+    directoryMember(principalId: string): Promise<DirectoryMember | null>;
+  },
   input: { scope?: string; recipient?: string; email?: string },
   hints: { invalidScope: (scope: string) => string; targetRequired: string; allowEmail?: boolean },
 ): Promise<ResolvedShareTarget> {
@@ -74,8 +92,11 @@ export async function resolveShareTarget(
   if (scope && recipient) return { kind: "invalid", message: "pass either scope or recipient, not both" };
   if (scope) {
     if (scope === "org") return { kind: "ok", scope: scopeId("org", configOrgId()), label: "everyone in the org" };
-    if (parseScopeId(scope).kind === null) return { kind: "invalid", message: hints.invalidScope(scope) };
-    return { kind: "ok", scope, label: scope };
+    const { kind, ref } = parseScopeId(scope);
+    if (kind === null) return { kind: "invalid", message: hints.invalidScope(scope) };
+    const person =
+      kind === "personal" ? await app.directoryMember(ref).catch(swallowAs(`share target name ${scope}`, null)) : null;
+    return { kind: "ok", scope: canonicalScopeId(scope), label: person?.displayName ?? scopeLabel(scope) };
   }
   if (recipient) {
     const r = await app.resolveRecipient(recipient);
@@ -100,6 +121,7 @@ export interface ArtifactHome {
   ownerScopeId: ScopeId;
   createdBy: string;
   grantRef: string;
+  name?: string;
 }
 
 export interface ShareArtifactRequest {
@@ -126,12 +148,12 @@ export interface ShareOffers {
   public: boolean;
 }
 
-export function shareOffers(type: ArtifactType, home: ArtifactHome): ShareOffers {
+export function shareOffers(type: ArtifactType, home: ArtifactHome, canSetPublic = false): ShareOffers {
   return {
     org: type !== "skill",
-    manage: type !== "cron" || !home.ownerScopeId.startsWith("personal:"),
+    manage: type !== "meeting" && (type !== "cron" || !home.ownerScopeId.startsWith("personal:")),
     email: type === "deploy",
-    public: type === "deploy",
+    public: type === "deploy" && canSetPublic,
   };
 }
 
@@ -152,7 +174,13 @@ export type ShareArtifactResult =
     }
   | {
       ok: false;
-      code: "bad_request" | "recipient_not_found" | "ambiguous_recipient" | "share_failed" | DeployAccessErrorCode;
+      code:
+        | "bad_request"
+        | "recipient_not_found"
+        | "ambiguous_recipient"
+        | "share_failed"
+        | "approval_required"
+        | DeployAccessErrorCode;
       message: string;
       candidates?: Array<{ id: string; label: string }>;
     };

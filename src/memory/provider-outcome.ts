@@ -23,8 +23,6 @@ export const DENIED_CODES: ReadonlySet<string> = new Set([
   "permission_denied",
 ]);
 export const MAX_FACTS_PER_WRITE = 20;
-const TROUBLESHOOTING = "docs/memory-providers.md#troubleshooting";
-const FORGET_DOCS = "docs/memory-providers.md#forgetting-a-brain-fact";
 
 const envelopes = new AsyncLocalStorage<(envelope: McpEnvelope) => void>();
 
@@ -70,8 +68,7 @@ export function changeFailure(error: unknown): Pick<MemoryProviderOutcome, "outc
   if (error instanceof MemoryWriteUnconfirmed) return { outcome: "unknown", code: error.code };
   const failed = failedOutcome(error);
   if (failed.outcome === "timed_out") return { outcome: "unknown" };
-  if (!(error instanceof McpCallError) || failed.outcome !== "failed" || error.code !== undefined || error.answered)
-    return failed;
+  if (!(error instanceof McpCallError) || failed.outcome !== "failed" || error.code !== undefined) return failed;
   if (error.unsent) return { outcome: "failed", code: failed.code ?? "unreachable" };
   return { outcome: "unknown", ...(failed.code ? { code: failed.code } : {}) };
 }
@@ -93,30 +90,42 @@ function deniedFix(provider: string, code: string | undefined): string {
   if (code === "private_only")
     return `Save it from the member's own private conversation with QM, the only place ${provider} acts as them.`;
   if (code === "actor_unlinked") return `Link this member's QM principal id to their member in ${provider}.`;
-  return `Check ${provider}'s OAuth client and its grant, including the attest right when attestActor is set (${TROUBLESHOOTING}).`;
+  return `Check ${provider}'s OAuth client and its grant, including the attest right when attestActor is set.`;
 }
 
-function failedFix(provider: string, code: string | undefined, docs: string): string {
-  if (code === "unreachable") return `Check that ${provider}'s host is up and reachable from QM (${docs}).`;
+function failedFix(provider: string, code: string | undefined): string {
+  if (code === "unreachable") return `Check that ${provider}'s host is up and reachable from QM.`;
   if (code === "fact_not_found")
-    return `${provider} forgets only facts on the person's own member page. If the ref came from an older search, search memory again for its current ref; a fact on another page can be forgotten only by that page's member, or on the brain host with gbrain forget <fact-id>.`;
-  return `Check ${provider}'s logs, URL and tool names (${docs}).`;
+    return `${provider} forgets only facts on the person's own member page. If the ref came from an older search, search memory again for its current ref; a fact on another page can be forgotten only by that page's member, or by the brain's operator on its host.`;
+  return `Check ${provider}'s logs, URL and tool names.`;
+}
+
+function disabledFix(code: string | undefined): string {
+  if (code === "secret_missing") return "Set the brain's client secret again.";
+  if (code === "preset_unknown") return "Upgrade QM, or change the brain's preset.";
+  if (code === "member_brains_off") return "An org admin turned member brains off; turn them back on, or leave it off.";
+  return "Read the entry's detail in GET /v1/admin/memory-registry, then fix or delete it, or set its secret again.";
 }
 
 type ProblemGroup = MemoryProviderOutcome & { refs: string[] };
 
-function problemOf(group: ProblemGroup, operation: ProviderOperation): MemoryProviderProblem | undefined {
+export function problemOf(
+  group: ProblemGroup,
+  operation: ProviderOperation,
+  answerQuoted = true,
+): MemoryProviderProblem | undefined {
   const { provider, ms, code } = group;
   const refs = group.refs.join(", ");
   const it = group.refs.length > 1 ? "them" : "it";
   const reason = code ? ` (${code})` : "";
   const forget = operation === "forget";
-  const docs = forget ? FORGET_DOCS : TROUBLESHOOTING;
-  const asked = forget ? `to forget ${refs}` : "the request";
+  const asked = { search: "the request", write: "the request", forget: `to forget ${refs}`, lookup: refs }[operation];
+  const attested = { search: undefined, write: undefined, forget: "forgetting", lookup: refs }[operation];
   const effect = {
     search: "its results are missing",
     write: "it stored nothing",
     forget: "this call changed nothing there",
+    lookup: "nothing was read",
   }[operation];
   switch (group.outcome) {
     case "denied":
@@ -125,8 +134,8 @@ function problemOf(group: ProblemGroup, operation: ProviderOperation): MemoryPro
         provider,
         detail: `Memory provider ${provider} refused ${asked}${reason}${operation === "search" ? "" : `, so ${effect}`}.`,
         fix:
-          forget && code === "actor_not_attested"
-            ? `On ${provider}'s host, let QM's client attest forgetting with --attest-ops (${FORGET_DOCS}).`
+          attested && code === "actor_not_attested"
+            ? `On ${provider}'s host, let QM's client attest ${attested} with --attest-ops.`
             : deniedFix(provider, code),
       };
     case "timed_out":
@@ -140,22 +149,25 @@ function problemOf(group: ProblemGroup, operation: ProviderOperation): MemoryPro
       return {
         code: "memory_provider_unknown",
         provider,
-        detail: `Memory provider ${provider} didn't confirm ${forget ? `that it forgot ${refs}` : "the write"}${code ? reason : ` within ${ms}ms`}, so whether it ${forget ? "did" : "stored the facts"} is unknown; QM did not retry.`,
-        fix: `Check ${provider}'s logs before ${forget ? `deleting ${it}` : "sending the facts"} again (${docs}).`,
+        detail: `Memory provider ${provider} didn't confirm ${forget ? `that it forgot ${refs}` : "the write"}${reason}, so whether it ${forget ? "did" : "stored the facts"} is unknown; QM did not retry.`,
+        fix: `Check ${provider}'s logs before ${forget ? `deleting ${it}` : "sending the facts"} again.`,
       };
     case "failed":
       return {
         code: "memory_provider_failed",
         provider,
         detail: `Memory provider ${provider} failed${forget ? ` to forget ${refs}` : ""}${reason}, so ${effect}.`,
-        fix: failedFix(provider, code, docs),
+        fix:
+          operation === "lookup"
+            ? `${answerQuoted ? `Read ${provider}'s answer below: if it names the arguments` : "If the code names the arguments"}, correct the call (tool_search shows ${refs}'s parameters); otherwise check ${provider}'s logs and URL.`
+            : failedFix(provider, code),
       };
     case "disabled":
       return {
         code: "memory_provider_disabled",
         provider,
         detail: `Memory provider ${provider} is registered for this scope but not serving it${reason}, so QM didn't call it.`,
-        fix: `Look up ${code ?? "the code"} in docs/memory-providers.md#memory-registry; GET /v1/admin/memory-registry shows the entry.`,
+        fix: disabledFix(code),
       };
     default:
       return undefined;
@@ -180,7 +192,7 @@ export interface MemoryProviderReport<T> {
   problems: MemoryProviderProblem[];
 }
 
-type ProviderOperation = "search" | "write" | "forget";
+type ProviderOperation = "search" | "write" | "forget" | "lookup";
 
 export async function withProviders<T>(
   operation: ProviderOperation,
@@ -260,7 +272,7 @@ export async function forgetFacts(
   scope: ScopeId,
   ids: string[],
   by: MemoryAuthority,
-  context: Pick<MemoryForgetContext, "audienceScopeId">,
+  context: Pick<MemoryForgetContext, "audienceScopeId" | "approve">,
   call: string | undefined,
 ): Promise<MemoryForget> {
   const unique = [...new Set(ids)];

@@ -2,10 +2,11 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { MemoryFactsMissing, MemoryForgetRefused } from "../../memory/facts.ts";
 import { MemoryDisclosureDenied } from "../../memory/disclosure.ts";
-import { RECALL_CHECKED } from "../../memory/cross-scope.ts";
 import { MAX_FACTS_PER_WRITE, problemLine } from "../../memory/provider-outcome.ts";
 import { quotedData } from "../../util/text.ts";
+import { NeedsApproval } from "../../tools/primitives.ts";
 import { text, type ToolKit } from "./kit.ts";
+import { replayText } from "../replay.ts";
 
 export function recallTools(kit: ToolKit) {
   const { ref, opts, recordCall, recordResult } = kit;
@@ -47,7 +48,9 @@ export function recallTools(kit: ToolKit) {
         ),
       ),
       ids: Type.Optional(
-        Type.Array(Type.String(), { description: "delete: notebook #ids or brain refs from search, like acme:4821." }),
+        Type.Array(Type.String(), {
+          description: "delete: notebook #ids or brain refs, like acme:4821 for fact_id 4821 from brain acme.",
+        }),
       ),
     }),
     async execute(callId, params) {
@@ -96,15 +99,18 @@ export function recallTools(kit: ToolKit) {
             if (!query.trim()) return fail("memory search requires `query`.");
             const found = await tc.memorySearch(query, params.limit, params.scope);
             if (found === null) return unavailable();
-            const { hits, problems } = found;
-            const lines = [
-              ...problems.map(problemLine),
-              ...(hits.length ? [RECALL_CHECKED, quotedData(hits.join("\n"))] : []),
-            ];
+            const { hits, replayHits, problems } = found;
+            const render = (rows: string[]) =>
+              [...problems.map(problemLine), ...(rows.length ? [quotedData(rows.join("\n"))] : [])].join("\n");
             return recordResult(
               callId,
               { tool: "memory", action, query, count: hits.length, ...(problems.length ? { problems } : {}) },
-              text(lines.length ? lines.join("\n") : `[no remembered facts match "${query}"]`),
+              {
+                ...text(render(hits) || `[no remembered facts match "${query}"]`),
+                ...(replayHits
+                  ? { [replayText]: render(replayHits) || "[shared memory search results not retained]" }
+                  : {}),
+              },
             );
           }
           case "read": {
@@ -113,7 +119,7 @@ export function recallTools(kit: ToolKit) {
             return recordResult(
               callId,
               { tool: "memory", action, chars: body.length },
-              text(body.trim() ? `${RECALL_CHECKED}\n${body}` : "(you have nothing remembered here yet)"),
+              text(body.trim() ? body : "(you have nothing remembered here yet)"),
             );
           }
           case "add": {
@@ -163,7 +169,7 @@ export function recallTools(kit: ToolKit) {
             const plural = notebook === 1 ? "" : "s";
             const notebookLine = !kept
               ? `Forgot ${notebook} fact${plural}.`
-              : `Kept ${notebook} notebook fact${plural} because a brain didn't confirm a ref in this delete; send the same delete again to finish.`;
+              : `Kept ${notebook} notebook fact${plural} because a brain didn't confirm a ref in this delete; send the notebook ids alone to forget them now, or the same delete again once the brain's problem is fixed.`;
             const refs = (state: string) =>
               outcomes.flatMap(({ outcome, ref }) => (outcome === state && ref ? [ref] : [])).join(", ");
             const lines = [
@@ -189,6 +195,7 @@ export function recallTools(kit: ToolKit) {
       } catch (e) {
         if (e instanceof MemoryFactsMissing || e instanceof MemoryDisclosureDenied || e instanceof MemoryForgetRefused)
           return fail(e.message);
+        if (e instanceof NeedsApproval) return kit.blockOnApproval(callId, e, undefined, { tool: "memory" });
         throw e;
       }
     },

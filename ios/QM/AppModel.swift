@@ -22,7 +22,6 @@ final class AppModel {
   var error: String?
   var loading = false
   private(set) var filter = ConversationFilter.active
-  private(set) var search = ""
   private(set) var webOnly = false
   private(set) var narrowing = false
   private(set) var nextCursor: String?
@@ -30,12 +29,17 @@ final class AppModel {
   private(set) var openThread: String?
   private(set) var hasLoadedConversations = false
   private(set) var updatingConversationIDs = Set<String>()
+  var pushToken: String?
+  var linkedWorkspace: URL?
+  var notifiedConversation: Conversation?
+  private var pushAccount: String?
   var showingInitialConversationLoad: Bool {
     loading && !hasLoadedConversations && conversations.isEmpty && error == nil
   }
   private let signIn = SignIn()
   private var cleanedAccount: String?
   private let defaults: UserDefaults
+  private let configuration: URLSessionConfiguration
   private var loadRevision = UUID()
   private var pageRevision = UUID()
   private var paged = false
@@ -46,6 +50,7 @@ final class AppModel {
     configuration: URLSessionConfiguration = .ephemeral
   ) {
     self.defaults = defaults
+    self.configuration = configuration
     let raw =
       defaults.string(forKey: "workspaceOrigin") ?? configuredURL
       ?? (Bundle.main.object(forInfoDictionaryKey: "QMBaseURL") as? String ?? "")
@@ -61,9 +66,38 @@ final class AppModel {
       throw QMError.message("That isn’t a valid workspace address. \(Self.workspaceAddressHint)")
     }
     if url == client?.baseURL { return }
-    signOut()
-    client = APIClient(baseURL: url)
+    signIn.cancel()
+    unregisterPushDevice(from: client)
+    client?.invalidate()
+    client = APIClient(baseURL: url, configuration: configuration)
+    clearAccount()
+    error = nil
     defaults.set(url.absoluteString, forKey: "workspaceOrigin")
+  }
+
+  func openWorkspaceLink(_ link: URL) {
+    guard link.scheme == "qm", link.host == "workspace" else { return }
+    guard link.path.isEmpty, link.fragment == nil,
+      let items = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems,
+      items.count == 1, items[0].name == "origin",
+      let origin = items[0].value.flatMap(Self.workspaceURL)
+    else {
+      error = "This link doesn’t point to a valid QM workspace."
+      return
+    }
+    linkedWorkspace = origin == client?.baseURL ? nil : origin
+  }
+
+  func confirmLinkedWorkspace() -> Bool {
+    guard let origin = linkedWorkspace else { return false }
+    linkedWorkspace = nil
+    do {
+      try selectWorkspace(origin.absoluteString)
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
   }
 
   static func workspaceURL(_ raw: String) -> URL? {
@@ -93,6 +127,27 @@ final class AppModel {
     #else
       return false
     #endif
+  }
+
+  func signedInWorkspaces() -> Set<URL> {
+    Set(SessionVault.accounts().compactMap(Self.workspaceURL))
+  }
+
+  func signOut(of workspace: URL) {
+    guard workspace != client?.baseURL else {
+      signOut()
+      return
+    }
+    let other = APIClient(baseURL: workspace, configuration: configuration)
+    unregisterPushDevice(from: other)
+    if let user = other.vault.user() {
+      DraftStore.removeAccount(workspace.absoluteString + user)
+    }
+    other.signOut()
+  }
+
+  static func workspaceLabel(_ url: URL) -> String {
+    url.host().map { host in url.port.map { "\(host):\($0)" } ?? host } ?? url.absoluteString
   }
 
   static var workspaceAddressHint: String {
@@ -128,6 +183,14 @@ final class AppModel {
   func restore() async {
     guard client?.hasSession == true else { return }
     await load()
+  }
+
+  func signInOrRestore() async {
+    if client?.hasSession == true {
+      await restore()
+    } else {
+      await authenticate()
+    }
   }
 
   func watchConversations(interval: Duration = .seconds(5)) async {
@@ -190,12 +253,17 @@ final class AppModel {
       let account = client.baseURL.absoluteString + user.user
       if cleanedAccount != account {
         try DraftStore.pruneAttachments(account)
+        client.vault.setUser(user.user)
         cleanedAccount = account
       }
       guard self.client === client, current == client.generation, loadRevision == revision else {
         return
       }
       identity = user
+      if user.permissions?.contains("push") == true, pushAccount != account {
+        pushAccount = account
+        Task { await requestPushNotifications() }
+      }
       let list = try await fetchedList
       guard self.client === client, current == client.generation, loadRevision == revision else {
         return
@@ -226,33 +294,25 @@ final class AppModel {
     }
   }
 
-  func visibleConversations(search: String, webOnly: Bool) -> [Conversation] {
-    let matchingScopes = Set(
-      contexts.filter { $0.title.localizedCaseInsensitiveContains(search) }.map(\.scopeId))
-    return sidebarConversations(conversations).filter {
-      filter.includes($0)
-        && (!webOnly || $0.surface == "web")
-        && (search.isEmpty || $0.label.localizedCaseInsensitiveContains(search)
-          || $0.contextLabel?.localizedCaseInsensitiveContains(search) == true
-          || matchingScopes.contains($0.scopeId))
+  func visibleConversations(webOnly: Bool) -> [Conversation] {
+    sidebarConversations(conversations).filter {
+      filter.includes($0) && (!webOnly || $0.surface == "web")
     }
   }
 
   private var listQuery: [URLQueryItem] {
     filter.query
       + (webOnly ? [URLQueryItem(name: "surface", value: "web")] : [])
-      + (search.isEmpty ? [] : [URLQueryItem(name: "q", value: search)])
   }
 
-  func narrow(search: String, webOnly: Bool) async {
-    guard search != self.search || webOnly != self.webOnly else { return }
-    self.search = search
+  func narrow(webOnly: Bool) async {
+    guard webOnly != self.webOnly else { return }
     self.webOnly = webOnly
     resetPaging()
     nextCursor = nil
     narrowing = true
     await load(refreshIdentity: false)
-    if search == self.search, webOnly == self.webOnly { narrowing = false }
+    if webOnly == self.webOnly { narrowing = false }
   }
 
   private func firstPage(_ list: ConversationList) -> [Conversation] {
@@ -360,6 +420,7 @@ final class AppModel {
         row.archived = resolved.archived
         row.color = resolved.color
         row.unread = resolved.unread
+        row.mentions = resolved.mentions
       }
     }
   }
@@ -380,6 +441,7 @@ final class AppModel {
     for index in conversations.indices
     where conversations[index].unread == true && threads.contains(conversations[index].threadRef) {
       conversations[index].unread = false
+      conversations[index].mentions = nil
       ids.append(conversations[index].id)
     }
     let generation = client.generation
@@ -402,8 +464,15 @@ final class AppModel {
     identity.map { .draft(user: $0.user) }
   }
 
+  private func unregisterPushDevice(from client: APIClient?) {
+    guard let client, let pushToken else { return }
+    client.sendDetached(
+      "api/push/device", query: [.init(name: "token", value: pushToken)], method: "DELETE")
+  }
+
   func signOut() {
     signIn.cancel()
+    unregisterPushDevice(from: client)
     if let client, let identity {
       DraftStore.removeAccount(client.baseURL.absoluteString + identity.user)
     }
@@ -414,10 +483,15 @@ final class AppModel {
 
   func resetAfterSessionLoss() {
     guard client?.hasSession != true else { return }
+    clearAccount()
+  }
+
+  private func clearAccount() {
     loadRevision = UUID()
     resetPaging()
     loading = false
     cleanedAccount = nil
+    pushAccount = nil
     identity = nil
     conversations = []
     filter = .active

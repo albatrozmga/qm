@@ -16,7 +16,7 @@ import {
 import { errMessage } from "../../../util/errors.ts";
 import { sendJson } from "../../http.ts";
 import type { ApiCtx } from "../route.ts";
-import { audit, authorizeAdmin, isObj, orgScope } from "../shared.ts";
+import { audit, requireOrgAdmin, isObj, orgScope } from "../shared.ts";
 import { isToolkitId } from "../../../mcp/connector-apps.ts";
 
 const AUTH_MODES: McpServerAuthMode[] = ["none", "bearer", "client-credentials", "oauth-user"];
@@ -35,11 +35,6 @@ function parseApps(value: unknown): McpServerApp[] | null {
   return apps.every((app) => app !== null) ? apps : null;
 }
 
-async function actor(ctx: ApiCtx) {
-  const scope = orgScope(ctx.deps);
-  return authorizeAdmin(ctx, scope);
-}
-
 function redact(server: McpServer): Omit<McpServer, "bearerToken" | "clientSecret"> & {
   hasBearerToken: boolean;
   hasClientSecret: boolean;
@@ -49,9 +44,8 @@ function redact(server: McpServer): Omit<McpServer, "bearerToken" | "clientSecre
 }
 
 export async function getMcpServers(ctx: ApiCtx): Promise<void> {
-  const authorized = await actor(ctx);
+  const authorized = await requireOrgAdmin(ctx);
   if (!authorized) return;
-  if (!ctx.deps.mcpServers) return sendJson(ctx.res, 404, { error: "not_found" });
   audit(ctx, {
     principalId: authorized.id,
     action: "mcp-servers.read",
@@ -61,7 +55,7 @@ export async function getMcpServers(ctx: ApiCtx): Promise<void> {
   const servers = await ctx.deps.mcpServers.list();
   return sendJson(ctx.res, 200, {
     servers: servers.map(redact),
-    tools: (await ctx.deps.mcpToolService?.toolDefs())?.map(
+    tools: (await ctx.deps.mcpToolService.toolDefs())?.map(
       ({ name, serverId, description, readOnly, needsApproval }) => ({
         name,
         serverId,
@@ -74,9 +68,8 @@ export async function getMcpServers(ctx: ApiCtx): Promise<void> {
 }
 
 export async function putMcpServer(ctx: ApiCtx): Promise<void> {
-  const authorized = await actor(ctx);
+  const authorized = await requireOrgAdmin(ctx);
   if (!authorized) return;
-  if (!ctx.deps.mcpServers) return sendJson(ctx.res, 404, { error: "not_found" });
   const id = ctx.params.id ?? "";
   if (!isValidMcpServerId(id)) {
     return sendJson(ctx.res, 400, {
@@ -229,6 +222,7 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
       : {}),
     ...(existing?.tools ? { tools: existing.tools } : {}),
     ...(existing?.about ? { about: existing.about } : {}),
+    ...(existing?.instructions ? { instructions: existing.instructions } : {}),
     ...(approval === "annotations" ? {} : { approval }),
     ...(catalog ? { catalog } : {}),
     ...(attestActor ? { attestActor } : {}),
@@ -271,7 +265,8 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
     try {
       const listing = await ctx.deps.mcpToolService.probe(server, authorized.id);
       toolNames = listing.tools.map((t) => t.name);
-      if (listing.about) server.about = listing.about;
+      server.about = listing.about;
+      server.instructions = listing.instructions;
     } catch (e) {
       return sendJson(ctx.res, 400, {
         error: "unreachable",
@@ -290,9 +285,8 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
 }
 
 export async function deleteMcpServer(ctx: ApiCtx): Promise<void> {
-  const authorized = await actor(ctx);
+  const authorized = await requireOrgAdmin(ctx);
   if (!authorized) return;
-  if (!ctx.deps.mcpServers) return sendJson(ctx.res, 404, { error: "not_found" });
   const id = ctx.params.id ?? "";
   if (!(await ctx.deps.mcpServers.get(id))) return sendJson(ctx.res, 404, { error: "not_found" });
   await ctx.deps.mcpServers.delete(id);

@@ -6,9 +6,6 @@ import { normalizeAllowFrom, parseAllowFrom } from "./allow-from.ts";
 import { trimTrailing, trimTrailingSlashes } from "../util/text.ts";
 import { errMessage } from "../util/errors.ts";
 
-export const NO_RETRY = { retryConfig: { retries: 0 } } as const;
-export const HISTORY_NO_RETRY = { ...NO_RETRY, rejectRateLimitedCalls: true } as const;
-
 function parseSlackHistoryLimit(value: string | undefined): number | undefined {
   if (!value?.trim()) return undefined;
   const limit = Number(value);
@@ -25,6 +22,7 @@ export interface SlackPluginConfig {
   receiverFactory?: (staging?: EnvelopeStaging) => Receiver;
   botToken: string;
   accountId?: string;
+  personaId?: string;
   allowFrom?: string[];
   denyMessage?: string;
   coreSingleton?: boolean;
@@ -37,11 +35,11 @@ export interface SlackPluginConfig {
   userToken?: string;
   copilotBotToken?: string;
   webUiPublicUrl?: string;
+  chatWebUrl?: string;
   identityEmail?: string;
   logLevel?: string;
   userSnapshotTtlMs?: number;
   channelMembersTtlMs?: number;
-  maxPrivateChannels?: number;
   recentMessages?: number;
   userCacheTtlMs?: number;
   botIdentity?: { username?: string; icon_emoji?: string };
@@ -105,7 +103,6 @@ export function slackPluginConfigFromEnv(
     ...opt("logLevel", env.SLACK_LOG_LEVEL),
     ...opt("userSnapshotTtlMs", num(env.SLACK_USER_SNAPSHOT_TTL_MS)),
     ...opt("channelMembersTtlMs", num(env.SLACK_CHANNEL_MEMBERS_TTL_MS)),
-    ...opt("maxPrivateChannels", num(env.SLACK_MAX_PRIVATE_CHANNELS)),
     ...opt("recentMessages", num(env.SLACK_RECENT_MESSAGES)),
     ...opt("userCacheTtlMs", num(env.SLACK_USER_CACHE_TTL_MS)),
     ...(() => {

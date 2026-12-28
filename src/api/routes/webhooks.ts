@@ -3,11 +3,12 @@ import type { Webhook } from "../../triggers/types.ts";
 import { WEBHOOK_SCHEMES } from "../../webhooks/verifiers.ts";
 import type { CreateWebhookInput, WebhookPatch } from "../../webhooks/webhook-store.ts";
 import { errMessage } from "../../util/errors.ts";
-import { administersWebhook, canAdministerWebhook, editWebhook } from "../control-service.ts";
-import { PayloadTooLargeError, readRawBody, sendJson } from "../http.ts";
+import { readRawBody, sendJson } from "../http.ts";
 import { bearerToken } from "../request-tenant.ts";
 import { isObj } from "./shared.ts";
-import type { ApiCtx, BaseCtx, Route } from "./route.ts";
+import { withInternalAudience, type ApiCtx, type BaseCtx, type Route } from "./route.ts";
+import { actionApproved, routeSignOff } from "../action-approval.ts";
+import { personalScope } from "../../types.ts";
 
 const FILTERS_MESSAGE = "every filter requires a non-empty path and at least one non-empty value";
 const VERIFICATION_MESSAGE = "a supported verification scheme and non-empty secret are required";
@@ -21,7 +22,7 @@ function isWebhookVerification(value: Record<string, unknown>): boolean {
   );
 }
 
-function isWebhookFilters(value: unknown): value is Webhook["filters"] {
+function isWebhookFilters(value: unknown): value is NonNullable<Webhook["filters"]> {
   return (
     Array.isArray(value) &&
     value.every(
@@ -43,19 +44,8 @@ export function redactWebhook(w: Webhook): Webhook {
 
 async function incomingWebhook(ctx: BaseCtx): Promise<void> {
   const { req, res, deps, params, url } = ctx;
-  if (!deps.webhookReceiver) {
-    req.resume();
-    return sendJson(res, 404, { error: "not_found" });
-  }
   const id = params.id!;
-  let rawBody: string;
-  try {
-    rawBody = await readRawBody(req);
-  } catch (e) {
-    if (e instanceof PayloadTooLargeError)
-      return sendJson(res, 413, { error: "payload_too_large", message: errMessage(e) });
-    throw e;
-  }
+  const rawBody = await readRawBody(req);
   const out = await deps.webhookReceiver.deliver(id, {
     headers: req.headers,
     rawBody,
@@ -105,7 +95,7 @@ function personWebhook(body: unknown, owner: string): CreateWebhookInput | { err
   };
   if (!isWebhookVerification(verification)) return { error: "bad_request", message: VERIFICATION_MESSAGE };
   return {
-    ownerScopeId: `personal:${owner}`,
+    ownerScopeId: personalScope(owner),
     owner,
     createdBy: owner,
     ...(typeof body.title === "string" ? { title: body.title } : {}),
@@ -124,6 +114,7 @@ async function createWebhook(ctx: ApiCtx): Promise<void> {
       action?: unknown;
       filters?: unknown;
       destinationKey?: unknown;
+      persona?: unknown;
     };
     const ver = isObj(b.verification) ? (b.verification as { scheme?: unknown; secret?: unknown }) : undefined;
     if (b.title !== undefined && typeof b.title !== "string")
@@ -141,10 +132,13 @@ async function createWebhook(ctx: ApiCtx): Promise<void> {
         verification: { scheme: ver.scheme as Webhook["verification"]["scheme"], secret: ver.secret as string },
         ...(Array.isArray(b.filters) ? { filters: b.filters as Webhook["filters"] } : {}),
         ...(typeof b.destinationKey === "string" ? { destinationKey: b.destinationKey } : {}),
+        ...(typeof b.persona === "string" || b.persona === null ? { persona: b.persona } : {}),
       },
       capability,
       deps.publicUrl,
+      ({ summary, shown }) => actionApproved(ctx, { summary, shownBody: shown }),
     );
+    if (res.writableEnded) return;
     if (!result.ok)
       return sendJson(res, WEBHOOK_ERROR_STATUS[result.code] ?? 400, { error: result.code, message: result.message });
     return sendJson(res, 200, { webhook: result.webhook, url: result.url });
@@ -167,49 +161,43 @@ function inboundUrl(publicBase: string | undefined, id: string): string {
 }
 
 async function listWebhooks(ctx: ApiCtx): Promise<void> {
-  const { res, app, deps, capability, actor, url } = ctx;
-  const all = await app.listWebhooks();
+  const { res, deps, capability, actor, url } = ctx;
   const viewer = capability?.actorId ?? actor?.p ?? url.searchParams.get("viewer");
   if (!viewer) return sendJson(res, 400, { error: "bad_request", message: "viewer required" });
-  const isViewer = await app.personMatcher(viewer);
-  const allowed = await Promise.all(
-    all.map((webhook) => canAdministerWebhook(app, webhook, capability ?? { actorId: viewer }, isViewer)),
-  );
-  const visible = all.filter((_webhook, index) => allowed[index]);
+  const visible = await deps.control.listWebhooks(capability ?? { actorId: viewer });
   return sendJson(res, 200, {
     webhooks: visible.map((webhook) => ({ ...redactWebhook(webhook), url: inboundUrl(deps.publicUrl, webhook.id) })),
   });
 }
 
 async function listWebhookEvents(ctx: ApiCtx): Promise<void> {
-  const { res, app, params, capability, actor, url } = ctx;
-  const webhook = await app.getWebhook(params.id!);
-  const viewer = capability?.actorId ?? actor?.p ?? url.searchParams.get("viewer");
-  if (!viewer || !webhook || !(await administersWebhook(app, webhook, capability ?? { actorId: viewer }))) {
-    return sendJson(res, 404, { error: "not_found" });
-  }
-  return sendJson(res, 200, { events: await app.listWebhookEvents(webhook.id, viewer) });
+  const { res, deps, params, capability, actor, url } = ctx;
+  const viewer = actor?.p ?? url.searchParams.get("viewer");
+  if (!capability && !viewer) return sendJson(res, 404, { error: "not_found" });
+  const r = await deps.control.listWebhookEvents(params.id!, capability ?? { actorId: viewer! });
+  if (!r.ok) return sendJson(res, 404, { error: "not_found" });
+  return sendJson(res, 200, { events: r.events });
 }
 
 async function setWebhookEnabled(ctx: ApiCtx, enabled: boolean): Promise<void> {
-  const { res, app, params, capability, actor, url } = ctx;
-  const id = params.id!;
-  const webhook = await app.getWebhook(id);
-  if (!webhook) return sendJson(res, 404, { error: "not_found" });
-  const principalId = capability?.actorId ?? actor?.p ?? url.searchParams.get("principalId");
-  if (!principalId) return sendJson(res, 404, { error: "not_found" });
-  if (!(await administersWebhook(app, webhook, capability ?? { actorId: principalId }))) {
-    return sendJson(res, capability ? 403 : 404, {
-      error: capability ? "forbidden" : "not_found",
-      ...(capability ? { message: "not your webhook" } : {}),
-    });
-  }
-  await app.setWebhookEnabled(id, enabled);
+  const { res, deps, params, capability, actor, url } = ctx;
+  const principalId = actor?.p ?? url.searchParams.get("principalId");
+  if (!capability && !principalId) return sendJson(res, 404, { error: "not_found" });
+  const { signOff, held } = routeSignOff(ctx);
+  const r = await deps.control.setWebhookEnabled(
+    params.id!,
+    enabled,
+    capability ?? { actorId: principalId! },
+    ({ summary }) => signOff(summary),
+  );
+  if (held()) return;
+  if (!r.ok && !capability) return sendJson(res, 404, { error: "not_found" });
+  if (!r.ok) return sendJson(res, WEBHOOK_ERROR_STATUS[r.code] ?? 400, { error: r.code, message: r.message });
   return sendJson(res, 200, { ok: true });
 }
 
 async function updateWebhook(ctx: ApiCtx): Promise<void> {
-  const { res, app, deps, params, capability, actor, url, body } = ctx;
+  const { res, deps, params, capability, actor, url, body } = ctx;
   const patch: WebhookPatch = {};
   for (const field of ["title", "action"] as const) {
     const value = isObj(body) ? body[field] : undefined;
@@ -217,11 +205,21 @@ async function updateWebhook(ctx: ApiCtx): Promise<void> {
       return sendJson(res, 400, { error: "bad_request", message: `${field} must be a string` });
     if (typeof value === "string") patch[field] = value;
   }
+  const filters = isObj(body) ? body.filters : undefined;
+  if (filters !== undefined) {
+    if (!isWebhookFilters(filters)) return sendJson(res, 400, { error: "bad_request", message: FILTERS_MESSAGE });
+    patch.filters = filters;
+  }
   const principalId = actor?.p ?? url.searchParams.get("principalId");
   if (!capability && !principalId) return sendJson(res, 404, { error: "not_found" });
-  const r = capability
-    ? await deps.control.updateWebhook(params.id!, patch, capability)
-    : await editWebhook(app, params.id!, patch, { actorId: principalId! });
+  const { signOff, held } = routeSignOff(ctx);
+  const r = await deps.control.updateWebhook(
+    params.id!,
+    patch,
+    capability ?? { actorId: principalId! },
+    ({ summary }) => signOff(summary),
+  );
+  if (held()) return;
   if (!r.ok) return sendJson(res, WEBHOOK_ERROR_STATUS[r.code] ?? 400, { error: r.code, message: r.message });
   return sendJson(res, 200, { webhook: redactWebhook(r.webhook), url: inboundUrl(deps.publicUrl, r.webhook.id) });
 }
@@ -239,7 +237,7 @@ export const webhookRawRoutes: ReadonlyArray<Route<BaseCtx>> = [
   },
 ];
 
-export const webhookRoutes: ReadonlyArray<Route<ApiCtx>> = [
+export const webhookRoutes: ReadonlyArray<Route<ApiCtx>> = withInternalAudience([
   { method: "POST", path: "/v1/webhooks", browser: true, actor: "person", auth: "either", handle: createWebhook },
   { method: "GET", path: "/v1/webhooks", browser: true, actor: "query.viewer", auth: "either", handle: listWebhooks },
   {
@@ -274,4 +272,4 @@ export const webhookRoutes: ReadonlyArray<Route<ApiCtx>> = [
     auth: "either",
     handle: enableWebhook,
   },
-];
+]);

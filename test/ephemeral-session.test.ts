@@ -13,9 +13,11 @@ import { createPostgresSessionStore } from "../src/sessions/postgres-session-sto
 import { ambientTenant } from "../src/tenants/context.ts";
 import { scopeId } from "../src/types.ts";
 import { testDatabaseUrl } from "./support/test-database.ts";
+import { fakeToolContext } from "./support/agent-tools-fixtures.ts";
+import { testCore } from "./support/build-app.ts";
 
 test("ephemeral tools expose read-only memory/files/skills, scratch-only execute, and omit durable tools", () => {
-  const tools = createAgentTools({ current: null }, { ephemeral: true, controlTools: true });
+  const tools = createAgentTools({ current: fakeToolContext() }, { ephemeral: true, controlTools: true });
   const byName = new Map(tools.map((t) => [t.name, t]));
   for (const omitted of [
     "apps",
@@ -61,7 +63,7 @@ test("ephemeral sessions stay out of listings/search and hard-delete on clear an
     const user = "alice@example.com";
     const personal = scopeId("personal", user);
     const threadRef = `web:${user}:eph-1`;
-    const session = await sessions.getOrCreateByThread(threadRef, "dm", personal, undefined, "web", undefined, {
+    const session = await sessions.getOrCreateByThread(threadRef, "dm", personal, undefined, "web", {
       ephemeral: true,
     });
     assert.equal(session.ephemeral, true);
@@ -125,7 +127,7 @@ test("ephemeral sessions stay out of listings/search and hard-delete on clear an
     assert.equal(leftAct.rows[0].c, 0);
 
     const stuckRef = `web:${user}:eph-stuck`;
-    const stuck = await sessions.getOrCreateByThread(stuckRef, "dm", personal, undefined, "web", undefined, {
+    const stuck = await sessions.getOrCreateByThread(stuckRef, "dm", personal, undefined, "web", {
       ephemeral: true,
     });
     await sessions.addParticipant(stuck.id, user);
@@ -142,7 +144,7 @@ test("ephemeral sessions stay out of listings/search and hard-delete on clear an
       maxAttempts: 1,
     });
     const expiredRef = `web:${user}:eph-expired`;
-    const expired = await sessions.getOrCreateByThread(expiredRef, "dm", personal, undefined, "web", undefined, {
+    const expired = await sessions.getOrCreateByThread(expiredRef, "dm", personal, undefined, "web", {
       ephemeral: true,
     });
     await sessions.addParticipant(expired.id, user);
@@ -163,10 +165,7 @@ test("ephemeral capability tokens block control-plane writes", async () => {
       authorizesCapabilityScope: async () => true,
       listMemoryFacts: async () => [],
     } as never,
-    {
-      capabilitySecret: secret,
-      runs: { get: async () => null } as never,
-    },
+    { ...testCore(), capabilitySecret: secret, runs: { get: async () => null } as never },
   );
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -192,13 +191,13 @@ test("ephemeral capability tokens block control-plane writes", async () => {
     assert.equal(res.status, 403);
     const body = (await res.json()) as { error: string };
     assert.equal(body.error, "ephemeral_read_only");
-    const projRes = await fetch(`${url}/v1/projects`, {
+    const cronRes = await fetch(`${url}/v1/crons`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-agent-capability": token },
-      body: JSON.stringify({ name: "should not create" }),
+      body: JSON.stringify({ schedule: { everyMs: 60_000 }, task: "should not create" }),
     });
-    assert.equal(projRes.status, 403);
-    assert.equal(((await projRes.json()) as { error: string }).error, "ephemeral_read_only");
+    assert.equal(cronRes.status, 403);
+    assert.equal(((await cronRes.json()) as { error: string }).error, "ephemeral_read_only");
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

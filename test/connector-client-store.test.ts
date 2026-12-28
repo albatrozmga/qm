@@ -85,6 +85,17 @@ test("BYO record wins over env; the secret is encrypted at rest and never echoed
   assert.equal(c.clientRef, "org:default-org:google");
 });
 
+test("MICROSOFT_TENANT_ID pins the client stored by an admin too", async () => {
+  const store = testConfigStore("default-org", { connectorSecretKey: "k" });
+  await store.setConnectorClient(orgScope("default-org"), "microsoft", { clientId: "c", clientSecret: "s" });
+  const resolve = createConnectorClientResolver({
+    reader: store,
+    orgScopeId: orgScope,
+    secrets: createEnvSecretSource({ MICROSOFT_TENANT_ID: "tenant-123" }),
+  });
+  assert.equal((await resolve("microsoft", {})).tenantId, "tenant-123");
+});
+
 test("a provider with no org record falls back to env", async () => {
   const store = testConfigStore("default-org", { connectorSecretKey: "k" });
   const resolve = createConnectorClientResolver({

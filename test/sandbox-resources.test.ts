@@ -8,11 +8,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   createSandboxResources,
+  createTurnSandboxAccess,
   type SandboxResource,
   type SandboxResources,
   type SandboxDefault,
 } from "../src/sandbox/sandbox-resources.ts";
-import { createSandboxRouter } from "../src/sandbox/sandbox-routing.ts";
+import { createSandboxRouter, type SandboxBackendName } from "../src/sandbox/sandbox-routing.ts";
 import {
   upgradeLegacySandboxes,
   legacySandboxBackendForScope,
@@ -26,11 +27,34 @@ import { testAdvisoryLock, testCountedAdvisoryLock, testDatabaseUrl, testMap } f
 import { createPostgresRunStore } from "../src/runs/postgres-run-store.ts";
 import { probedCommand } from "./support/probed-command.ts";
 import { startedBy } from "./support/live-run.ts";
+import { sleep } from "../src/util/async.ts";
+import { randomUUID } from "node:crypto";
+import { withTenant } from "../src/tenants/context.ts";
+import { personalScope } from "../src/types.ts";
 
 async function jobComputers(resources: SandboxResources): Promise<SandboxResource[]> {
   const found: SandboxResource[] = [];
   await resources.eachJobComputer(async (computer) => void found.push(computer));
   return found;
+}
+
+function turnSandboxes(sandbox: Sandbox, sandboxResources: SandboxResources, overrides: object = {}) {
+  return createTurnSandboxes({
+    deps: { sandbox, sandboxResources },
+    input: { origin: { kind: "user" } },
+    actor: { id: "alice", type: "internal" },
+    session: { id: "s" },
+    resolution: { writableScopeId: "personal:alice", readOnlyScopeIds: [] },
+    scopeId: "personal:alice",
+    memoryScopeId: "personal:alice",
+    transferId: "t",
+    turnSessionKey: "s",
+    connectorEnv: {},
+    visibleSkills: [],
+    visibleSkillsForTurn: async () => [],
+    perf: { credsMs: 0 },
+    ...overrides,
+  } as unknown as TurnSandboxContext);
 }
 
 function fixture(configure?: (backend: Sandbox) => void, legacyScopes = ["personal:alice"]) {
@@ -104,7 +128,12 @@ function fixture(configure?: (backend: Sandbox) => void, legacyScopes = ["person
   } satisfies Parameters<typeof createSandboxResources>[0];
   const resources = createSandboxResources(options);
   const router = createSandboxRouter({ backends: { local: backend }, defaultBackend: "local", resources });
-  return { records, defaults, routes, resources, router, provisioned, backend, options, marker, upgrade };
+  const renamed = (name: SandboxBackendName, sandbox = backend) => {
+    const backends = { [name]: sandbox };
+    const resources = createSandboxResources({ ...options, backends, defaultBackend: name });
+    return { resources, router: createSandboxRouter({ backends, defaultBackend: name, resources }) };
+  };
+  return { records, defaults, routes, resources, router, provisioned, backend, options, marker, upgrade, renamed };
 }
 
 test("blank sandbox identities coexist and default changes never copy files or redirect existing handles", async () => {
@@ -128,6 +157,20 @@ test("blank sandbox identities coexist and default changes never copy files or r
   assert.equal(await router.readFile(old, "secret"), "old disk");
   assert.equal(a.scopeId, "personal:alice");
   assert.equal(a.resourceId, first.id);
+});
+
+test("a tenant sharing the deployment cannot create a computer on a provider that cannot keep tenants apart", async () => {
+  const { options, backend, provisioned } = fixture();
+  const resources = createSandboxResources({
+    ...options,
+    upgrade: undefined,
+    backends: { local: backend, e2b: backend },
+  });
+  await withTenant(randomUUID(), async () => {
+    assert.equal(resources.profiles().length, 1);
+    await assert.rejects(resources.create("alice", "personal:alice", "e2b"), /does not keep tenants apart/);
+  });
+  assert.deepEqual(provisioned, []);
 });
 
 test("provisioning a running computer does not wait behind a long-running command on it", async () => {
@@ -272,7 +315,9 @@ const sizedBackend = (sizes: Array<number | undefined>) => (backend: Sandbox) =>
 test("a computer's memory size is stored and reaches every later provision and restart", async () => {
   const sizes: Array<number | undefined> = [];
   const { resources, router } = fixture(sizedBackend(sizes));
-  const computer = await resources.create("alice", "personal:alice", "local", "big", undefined, undefined, 6);
+  const computer = await resources.create("alice", "personal:alice", "local", "big", undefined, undefined, {
+    memoryGb: 6,
+  });
   await resources.setDefault("alice", "personal:alice", computer.id);
   await router.provision("personal:alice");
   await router.restartComputer!("personal:alice");
@@ -291,17 +336,48 @@ test("a resize the backend refuses keeps the computer's old size", async () => {
       throw new Error("memory must not exceed 1Ti");
     };
   });
-  const computer = await resources.create("alice", "personal:alice", "local", "big", undefined, undefined, 6);
+  const computer = await resources.create("alice", "personal:alice", "local", "big", undefined, undefined, {
+    memoryGb: 6,
+  });
   await resources.setDefault("alice", "personal:alice", computer.id);
   await assert.rejects(resources.restart("alice", computer.id, 2000), /must not exceed 1Ti/);
   await router.provision("personal:alice");
   assert.deepEqual(sizes, [6, 2000, 6]);
 });
 
+test("a named image is stored on the computer, resolved for its provider, and refused where it is not set up", async () => {
+  const { options, backend } = fixture();
+  const sprites = { ...backend, profile: { ...backend.profile, backend: "sprites" } };
+  const resources = createSandboxResources({
+    ...options,
+    images: { toolchain: { local: "registry/toolchain:1", e2b: "toolchain" }, gpu: { e2b: "gpu" } },
+    backends: { local: backend, sprites },
+  });
+  const create = (backendName: string, image: string) =>
+    resources.create("alice", "personal:alice", backendName, "dev", undefined, undefined, { image });
+  const computer = await create("local", "toolchain");
+  assert.equal(computer.image, "toolchain");
+  assert.equal(await resources.imageFor(computer.backingScopeId), "registry/toolchain:1");
+  assert.equal(await resources.imageFor("sandbox-unknown"), undefined);
+  assert.deepEqual(
+    (await resources.list("alice", "personal:alice")).providers.map((p) => [p.name, p.images]),
+    [
+      ["local", ["toolchain"]],
+      ["sprites", undefined],
+    ],
+  );
+  await assert.rejects(
+    create("sprites", "toolchain"),
+    /^Error: image toolchain is not set up for sprites; it is available on local$/,
+  );
+  await assert.rejects(create("local", "gpu"), /^Error: image gpu is not set up for local$/);
+  await assert.rejects(create("local", "nope"), /^Error: unknown image nope; configured images: toolchain, gpu$/);
+});
+
 test("a memory size is refused on a backend that takes none", async () => {
   const { resources, records } = fixture();
   await assert.rejects(
-    resources.create("alice", "personal:alice", "local", "big", undefined, undefined, 4),
+    resources.create("alice", "personal:alice", "local", "big", undefined, undefined, { memoryGb: 4 }),
     /local computers take no memory size/,
   );
   assert.equal(
@@ -335,21 +411,7 @@ test("turn default changes invalidate cached provisioning while explicit calls d
   const a = await resources.create("alice", "personal:alice", "local");
   const b = await resources.create("alice", "personal:alice", "local");
   await resources.setDefault("alice", "personal:alice", a.id);
-  const turn = createTurnSandboxes({
-    deps: { sandbox: router, sandboxResources: resources },
-    input: { origin: { kind: "user" } },
-    actor: { id: "alice", type: "internal" },
-    session: { id: "s" },
-    resolution: { writableScopeId: "personal:alice", readOnlyScopeIds: [] },
-    scopeId: "personal:alice",
-    memoryScopeId: "personal:alice",
-    transferId: "t",
-    turnSessionKey: "s",
-    connectorEnv: { AGENT_API_TOKEN: "scope-token" },
-    visibleSkills: [],
-    visibleSkillsForTurn: async () => [],
-    perf: { credsMs: 0 },
-  } as unknown as TurnSandboxContext);
+  const turn = turnSandboxes(router, resources, { connectorEnv: { AGENT_API_TOKEN: "scope-token" } });
   const old = await turn.provision();
   await resources.setDefault("alice", "personal:alice", b.id);
   turn.invalidateProvision();
@@ -708,7 +770,11 @@ test("retirement waits for background startup to commit its live registry row", 
     destroyed = true;
   };
   const retiring = assert.rejects(resources.retire("alice", record.id), /live background work/);
-  release.resolve();
+  try {
+    assert.equal(await Promise.race([retiring.then(() => "retired"), sleep(100).then(() => "waiting")]), "waiting");
+  } finally {
+    release.resolve();
+  }
   await Promise.all([starting, retiring]);
   assert.equal(destroyed, false);
   assert.equal((await registry.get("job"))?.sandboxId, record.id);
@@ -766,17 +832,10 @@ test("resource activation honors scope defaults and preserves explicit legacy pr
   assert.equal(legacySandboxBackendForScope("org", "sprites", scopeDefaults), "sprites");
 });
 
-for (const [kind, waiting] of [
-  ["modal", "command"],
-  ["modal", "checkpoint"],
-  ["sprites", "command"],
-  ["sprites", "checkpoint"],
-] as const) {
-  test(`${kind} restart never queues behind an in-flight ${waiting}`, { timeout: 10000 }, async () => {
-    const { options, backend } = fixture();
-    const resources = createSandboxResources({ ...options, backends: { [kind]: backend }, defaultBackend: kind });
-    const router = createSandboxRouter({ backends: { [kind]: backend }, defaultBackend: kind, resources });
-    const record = await resources.create("alice", "personal:alice", kind);
+for (const waiting of ["command", "checkpoint"] as const) {
+  test(`restart never queues behind an in-flight ${waiting}`, { timeout: 10000 }, async () => {
+    const { resources, router, backend } = fixture();
+    const record = await resources.create("alice", "personal:alice", "local");
     await resources.setDefault("alice", "personal:alice", record.id);
     const handle = await router.provision("personal:alice");
     const entered = Promise.withResolvers<void>();
@@ -816,9 +875,8 @@ test(
   "Modal provisioning and destructive cleanup proceed while a command is in flight",
   { timeout: 10000 },
   async () => {
-    const { options, backend } = fixture();
-    const resources = createSandboxResources({ ...options, backends: { modal: backend }, defaultBackend: "modal" });
-    const router = createSandboxRouter({ backends: { modal: backend }, defaultBackend: "modal", resources });
+    const { backend, renamed } = fixture();
+    const { resources, router } = renamed("modal");
     const record = await resources.create("alice", "personal:alice", "modal");
     const handle = await router.provision("personal:alice", { sandboxId: record.id });
     const entered = Promise.withResolvers<void>();
@@ -852,9 +910,8 @@ test(
 );
 
 test("concurrent commands on one Sprites computer run together", { timeout: 10000 }, async () => {
-  const { options, backend } = fixture();
-  const resources = createSandboxResources({ ...options, backends: { sprites: backend }, defaultBackend: "sprites" });
-  const router = createSandboxRouter({ backends: { sprites: backend }, defaultBackend: "sprites", resources });
+  const { backend, renamed } = fixture();
+  const { resources, router } = renamed("sprites");
   const record = await resources.create("alice", "personal:alice", "sprites");
   const handle = await router.provision("personal:alice", { sandboxId: record.id });
   const release = Promise.withResolvers<void>();
@@ -876,10 +933,9 @@ test("concurrent commands on one Sprites computer run together", { timeout: 1000
 });
 
 test("parking teardown does not queue behind an in-flight command", { timeout: 10000 }, async () => {
-  const { options, backend } = fixture();
+  const { backend, renamed } = fixture();
   const parking: Sandbox = { ...backend, profile: { ...backend.profile, parksOnTeardown: true } };
-  const resources = createSandboxResources({ ...options, backends: { e2b: parking }, defaultBackend: "e2b" });
-  const router = createSandboxRouter({ backends: { e2b: parking }, defaultBackend: "e2b", resources });
+  const { resources, router } = renamed("e2b", parking);
   const record = await resources.create("alice", "personal:alice", "e2b");
   const handle = await router.provision("personal:alice", { sandboxId: record.id });
   const entered = Promise.withResolvers<void>();
@@ -905,10 +961,9 @@ test("parking teardown does not queue behind an in-flight command", { timeout: 1
 });
 
 test("a parking teardown keeps the computer warm when another run holds it by the time it parks", async () => {
-  const { options, backend } = fixture();
+  const { backend, renamed } = fixture();
   const parking: Sandbox = { ...backend, profile: { ...backend.profile, parksOnTeardown: true } };
-  const resources = createSandboxResources({ ...options, backends: { e2b: parking }, defaultBackend: "e2b" });
-  const router = createSandboxRouter({ backends: { e2b: parking }, defaultBackend: "e2b", resources });
+  const { resources, router } = renamed("e2b", parking);
   const record = await resources.create("alice", "personal:alice", "e2b");
   const handle = await router.provision("personal:alice", { sandboxId: record.id });
   const teardowns: unknown[] = [];
@@ -951,7 +1006,7 @@ test("concurrent routed commands hold no Postgres session connection while they 
   }
 });
 
-test("a verified live turn can create only its own new scope computer without directory mutations", async () => {
+test("a verified speaker's current turn can create only its own new scope computer without directory mutations", async () => {
   const { resources, router } = fixture(undefined, []);
   const scope = "channel:external-slack:T1:policy:C1";
   await resources.initialize();
@@ -1010,10 +1065,9 @@ test("a computer stays held until its last live run releases it, and ended runs 
 });
 
 test("two concurrent turns on one parking computer: only the last turn to finish parks it", async () => {
-  const { options, backend } = fixture();
+  const { backend, renamed } = fixture();
   const parking: Sandbox = { ...backend, profile: { ...backend.profile, parksOnTeardown: true } };
-  const resources = createSandboxResources({ ...options, backends: { e2b: parking }, defaultBackend: "e2b" });
-  const router = createSandboxRouter({ backends: { e2b: parking }, defaultBackend: "e2b", resources });
+  const { resources, router } = renamed("e2b", parking);
   const record = await resources.create("alice", "personal:alice", "e2b");
   await resources.setDefault("alice", "personal:alice", record.id);
   const teardowns: unknown[] = [];
@@ -1026,21 +1080,13 @@ test("two concurrent turns on one parking computer: only the last turn to finish
     return ((await runs.claim("worker", 60_000))[0] ?? null)!;
   };
   const turn = (runId: string, sessionId: string) =>
-    createTurnSandboxes({
+    turnSandboxes(router, resources, {
       deps: { sandbox: router, sandboxResources: resources, runs },
       input: { origin: { kind: "user" }, runId },
-      actor: { id: "alice", type: "internal" },
       session: { id: sessionId },
-      resolution: { writableScopeId: "personal:alice", readOnlyScopeIds: [] },
-      scopeId: "personal:alice",
-      memoryScopeId: "personal:alice",
       transferId: runId,
       turnSessionKey: sessionId,
-      connectorEnv: {},
-      visibleSkills: [],
-      visibleSkillsForTurn: async () => [],
-      perf: { credsMs: 0 },
-    } as unknown as TurnSandboxContext);
+    });
   const a = await start("sa");
   const b = await start("sb");
   const first = turn(a.id, "sa");
@@ -1058,17 +1104,7 @@ test("same-name skills from distinct sources keep their materialized assets sepa
   const { resources, router } = fixture();
   const record = await resources.create("alice", "personal:alice", "local");
   await resources.setDefault("alice", "personal:alice", record.id);
-  const turn = createTurnSandboxes({
-    deps: { sandbox: router, sandboxResources: resources },
-    input: { origin: { kind: "user" } },
-    actor: { id: "alice", type: "internal" },
-    session: { id: "s" },
-    resolution: { writableScopeId: "personal:alice", readOnlyScopeIds: [] },
-    scopeId: "personal:alice",
-    memoryScopeId: "personal:alice",
-    transferId: "t",
-    turnSessionKey: "s",
-    connectorEnv: {},
+  const turn = turnSandboxes(router, resources, {
     visibleSkillsForTurn: async (sources: readonly string[] = ["org:example", "personal:alice"]) =>
       sources.map((source) => ({
         skill: {
@@ -1083,7 +1119,7 @@ test("same-name skills from distinct sources keep their materialized assets sepa
         },
         shadowed: [],
       })),
-  } as unknown as TurnSandboxContext);
+  });
   const a = await turn.useSkill("helper", "SKILL.md", undefined, "org:example");
   const b = await turn.useSkill("helper", "SKILL.md", undefined, "personal:alice");
   const again = await turn.useSkill("helper", "SKILL.md", undefined, "org:example");
@@ -1180,7 +1216,7 @@ test("every resource-bound command reports the computer's load without disturbin
 
 test("a computer without an io pressure gauge reports it unavailable rather than a number", async () => {
   const { router } = fixture((backend) =>
-    shellRun(backend, () => "out\n\n__QM_LOAD__ - 0.42 2048 8192 10485760 104857600\n"),
+    shellRun(backend, () => "out\n\n__QM_LOAD__ - 0.42 2048 8192 10485760 104857600 - - - -\n"),
   );
   const r = await router.run(await router.provision("personal:alice"), "true");
   assert.equal(r.stdout, "out\n");
@@ -1214,7 +1250,7 @@ test("output a background job prints after the load line, and an unterminated he
 });
 
 test("load samples are written at most once per ten seconds per computer", async (t) => {
-  const { router, options } = fixture((backend) => shellRun(backend, () => "\n__QM_LOAD__ 1 1 1 2 1 2\n"));
+  const { router, options } = fixture((backend) => shellRun(backend, () => "\n__QM_LOAD__ 1 1 1 2 1 2 - - - -\n"));
   const handle = await router.provision("personal:alice");
   const puts: number[] = [];
   const put = options.loads.put.bind(options.loads);
@@ -1234,7 +1270,7 @@ test("load samples are written at most once per ten seconds per computer", async
 test("sustained io pressure is reported once per episode, then re-arms after it clears", async () => {
   let io = "88";
   const events: string[] = [];
-  const f = fixture((backend) => shellRun(backend, () => `\n__QM_LOAD__ ${io} 25 1 2 1 2\n`));
+  const f = fixture((backend) => shellRun(backend, () => `\n__QM_LOAD__ ${io} 25 1 2 1 2 - - - -\n`));
   const router = createSandboxRouter({
     backends: { local: f.backend },
     defaultBackend: "local",
@@ -1252,52 +1288,56 @@ test("sustained io pressure is reported once per episode, then re-arms after it 
   assert.deepEqual(events, ["io_pressure_high", "io_pressure_high"]);
 });
 
-test("the Sandboxes line counts the asking turn plus the runs holding the default and stays quiet when nothing is notable", async () => {
-  const { router, resources, options } = fixture((backend) =>
-    shellRun(backend, () => "\n__QM_LOAD__ 62.4 7.5 3072 8192 52428800 104857600\n"),
+test("the Sandboxes line names pressure on the default and blames the other runs live there", async () => {
+  const { router, resources } = fixture((backend) =>
+    shellRun(backend, () => "\n__QM_LOAD__ 62.4 7.5 7680 8192 52428800 104857600 - - 4 +run-1,run-2,run-3\n"),
   );
   const handle = await router.provision("personal:alice");
-  const id = handle.resourceId!;
-  await resources.hold(id, "run-1");
-  await options.loads.put(id, {
-    sampledAt: Date.now(),
-    ioFull60: 10,
-    load1: 0.5,
-    memUsedMb: 1024,
-    memTotalMb: 8192,
-    diskUsedGb: 10,
-    diskTotalGb: 100,
-  });
-  assert.equal(await defaultSandboxLoadLine(resources, "personal:alice", "run-1"), "");
-  await resources.hold(id, "run-2");
   await router.run(handle, "true");
-  const name = (await resources.get(id)).name || id.slice(0, 8);
-  assert.equal(
-    await defaultSandboxLoadLine(resources, "personal:alice", "run-3"),
-    `Sandboxes: default "${name}" (local) — 3 sessions active, io 62% saturated, load 7.5, mem 3.0/8.0 GB, disk 50% full (sampled 0s ago). Scratch: available.`,
-  );
+  const name = (await resources.get(handle.resourceId!)).name || handle.resourceId!.slice(0, 8);
+  const line = await defaultSandboxLoadLine(resources, "personal:alice", "run-3");
+  for (const fact of [`"${name}"`, "memory 94%", "disk is stalling", "2 other agents"])
+    assert.ok(line.includes(fact), fact);
 });
 
-test("a single session still sees the line when the disk is nearly full, without an io gauge, and with a stale sample", () => {
-  const resource = { id: "abcdef123456", name: "", backend: "modal" as const, holders: ["run-1"] };
-  const sample = {
+test("the Sandboxes line stays quiet for a busy but healthy computer and for a stale sample", () => {
+  const resource = { id: "abcdef123456", name: "" };
+  const sample: LoadSample = {
     sampledAt: 0,
     ioFull60: null,
-    load1: 1.2,
+    load1: 3.5,
     memUsedMb: 512,
     memTotalMb: 4096,
-    diskUsedGb: 90,
+    diskUsedGb: 20,
     diskTotalGb: 100,
+    cpus: 2,
+    liveRuns: ["run-1", "run-2", "run-3"],
   };
-  assert.equal(
-    sandboxLoadLine(resource, sample, 5 * 60_000),
-    'Sandboxes: default "abcdef12" (modal) — 1 session active, load 1.2, mem 0.5/4.0 GB, disk 90% full (stale, sampled 5m ago). Scratch: available.',
+  assert.equal(sandboxLoadLine(resource, sample, 60_000), "");
+  const disk = sandboxLoadLine(resource, { ...sample, diskUsedGb: 93.2 }, 60_000, "run-3");
+  for (const fact of ['"abcdef12"', "disk 93%", "6.8 GB free", "2 other agents"]) assert.ok(disk.includes(fact), fact);
+  const load = sandboxLoadLine(resource, { ...sample, load1: 9.1, liveRuns: ["run-3"] }, 60_000, "run-3");
+  assert.ok(load.includes("load 9.1 on 2 CPUs") && !load.includes("other agents"), load);
+  assert.equal(sandboxLoadLine(resource, { ...sample, diskUsedGb: 93.2 }, 11 * 60_000), "");
+});
+
+test("a run's commands and background jobs carry its tag, so another run on the computer counts them", async () => {
+  const { router } = fixture((backend) => shellRun(backend));
+  const mine = await router.provision("personal:alice");
+  const theirs = await router.provision("personal:alice");
+  mine.runId = `run-mine-${process.pid}`;
+  theirs.runId = `run-theirs-${process.pid}`;
+  await router.run(theirs, "sleep 3 >/dev/null 2>&1 &");
+  const r = await router.run(mine, "true");
+  assert.deepEqual(
+    r.load?.liveRuns?.filter((id) => id.endsWith(`-${process.pid}`)),
+    [theirs.runId],
   );
-  assert.equal(sandboxLoadLine(resource, { ...sample, diskUsedGb: 20 }, 5 * 60_000), "");
+  assert.ok(r.load?.cpus && r.load.cpus >= 1);
 });
 
 test("the recorded load sample takes mem and disk totals from the created size, falling back to the kernel's", async () => {
-  const hostLine = "\n__QM_LOAD__ - 0.00 1540 463713 1048584 536870912\n";
+  const hostLine = "\n__QM_LOAD__ - 0.00 1540 463713 1048584 536870912 - - - -\n";
   const kernel = fixture((backend) => shellRun(backend, () => hostLine));
   const bare = await kernel.router.provision("personal:alice");
   await kernel.router.run(bare, "true");
@@ -1320,4 +1360,82 @@ test("the recorded load sample takes mem and disk totals from the created size, 
   await sized.options.records.update(resized.resourceId!, (current) => ({ ...current, memoryGb: 8 }));
   await sized.router.run(resized, "true");
   assert.equal((await sized.resources.load(resized.resourceId!))?.memTotalMb, 8192);
+});
+
+test("a computer for members only refuses a guest's turn and is never a default", async () => {
+  const { resources } = fixture((backend) => (backend.profile.internalOnly = true));
+  const scope = "channel:team";
+  const box = await resources.create("alice", scope, "local");
+  assert.equal(box.internalOnly, true);
+  const placed = /never a default, background-job or swarm computer/;
+  await assert.rejects(resources.setDefault("alice", scope, box.id), placed);
+  await assert.rejects(resources.create("alice", scope, "local", "job", undefined, true), placed);
+  const at = { deps: { sandboxResources: resources }, scopeId: scope, resolution: { writableScopeId: scope } };
+  const turn = (type: "internal" | "guest", botActor = false) =>
+    createTurnSandboxAccess({ ...at, actor: { id: "alice", type }, botActor } as never);
+  assert.equal((await turn("internal").accessResource(box.id)).resource.id, box.id);
+  for (const sender of [turn("guest"), turn("internal", true)])
+    await assert.rejects(sender.accessResource(box.id), /this turn's sender is not one/);
+  assert.deepEqual(await turn("guest").usableResources([await resources.get(box.id)]), []);
+});
+
+test("a computer that acts as its creator is made and used only by them, privately, and is never a default", async () => {
+  let local!: Sandbox;
+  const { resources } = fixture((backend) => {
+    local = backend;
+  });
+  const shared = await resources.create("alice", "channel:team", "local");
+  await resources.create("admin", "personal:alice", "local", "theirs", "reserved-1");
+  local.profile.actsAsCreator = true;
+  const refused = /acts as the person who created it/;
+  assert.equal((await resources.access("admin", shared.id)).id, shared.id);
+  assert.equal(await resources.creatorOf(shared.backingScopeId), undefined);
+  assert.equal(await resources.createdBy(shared.backingScopeId), "alice");
+  assert.equal(await resources.createdBy("sandbox-missing"), undefined);
+  assert.equal(await resources.ownerOf(shared.backingScopeId), "channel:team");
+  assert.equal(await resources.ownerOf("channel:team"), "channel:team");
+  await assert.rejects(resources.ownerOf("default"), /known computer owner/);
+  await assert.rejects(resources.ownerOf("sandbox-missing"), /known computer owner/);
+  await assert.rejects(
+    resources.create("alice", "personal:alice", "local", "mine", "reserved-1"),
+    /reservation ownership mismatch/,
+  );
+
+  await assert.rejects(resources.create("alice", "channel:team", "local"), refused);
+  await assert.rejects(resources.create("admin", "personal:alice", "local"), refused);
+  await assert.rejects(resources.create("alice", "personal:alice", "local", "job", undefined, true), refused);
+  const swarm = [undefined, undefined, undefined, "swarm-1"] as const;
+  await assert.rejects(resources.create("alice", "personal:alice", "local", "worker", ...swarm), refused);
+  const mine = await resources.create("alice", "personal:alice", "local");
+  assert.equal(mine.actsAsCreator, true);
+  assert.equal((await resources.access("alice", mine.id)).id, mine.id);
+  await assert.rejects(resources.access("admin", mine.id), refused);
+  await assert.rejects(resources.setDefault("alice", "personal:alice", mine.id), refused);
+  const actionsFor = async (actor: string) =>
+    (await resources.list(actor, "personal:alice")).sandboxes.find((box) => box.id === mine.id)?.availableActions;
+  assert.deepEqual(await actionsFor("alice"), ["status", "restart", "retire"]);
+  assert.deepEqual(await actionsFor("admin"), ["retire"]);
+  assert.equal(await resources.creatorOf(mine.backingScopeId), "alice");
+  assert.equal(await resources.createdBy(mine.backingScopeId), "alice");
+
+  const turn = (actor: string, scopeId: string, audienceScopeId?: string) =>
+    createTurnSandboxAccess({
+      deps: {
+        sandboxResources: resources,
+        config: { resolveSharingPostureDurable: async () => "open" } as never,
+        isCurrentSharedScopeMember: async () => true,
+      },
+      actor: { id: actor, type: "internal" },
+      resolution: { writableScopeId: scopeId, egress: undefined } as never,
+      scopeId,
+      ...(audienceScopeId ? { audienceScopeId } : {}),
+      openResourceAccess: true,
+    });
+  const theirs = await resources.create("admin", personalScope("admin"), "local");
+  await assert.rejects(turn("admin", "channel:team").accessResource(theirs.id), refused);
+  await assert.rejects(turn("alice", "personal:alice").accessResource(mine.id), refused);
+  assert.equal((await turn("alice", "personal:alice", "personal:alice").accessResource(mine.id)).resource.id, mine.id);
+
+  await resources.retire("admin", mine.id);
+  assert.equal((await resources.get(mine.id)).state, "retired");
 });

@@ -1,4 +1,8 @@
 import { LitElement, css, html, type TemplateResult } from "lit";
+import { copyText, downloadText } from "./ui.ts";
+
+const loadCsv = () => import("papaparse");
+let csv: ReturnType<typeof loadCsv> | undefined;
 
 const SORTS = ["ascending", "descending", "none"] as const;
 type Sort = (typeof SORTS)[number];
@@ -18,59 +22,29 @@ function addDocumentStyles(): void {
   document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
 }
 
-type Decimal = "," | ".";
+const EMPTY_CELLS = new Set(["", "-", "–", "—", "n/a", "n/d", "s/d"]);
+const emptyCell = (value: string): boolean => EMPTY_CELLS.has(value.toLowerCase());
 
-const PLACEHOLDER = /^(?:[-–—]+|\?|n\.?\/?a\.?|n\/d|s\/d)$/i;
+const AMOUNT = String.raw`([-−+]?)\s?(?:[A-Z]{0,3}\$|[€£])?\s?([-−+]?)(\d[\d.,]*)\s?%?$`;
+const NUMBER = new RegExp(`^${AMOUNT}`);
+const FORMULA = new RegExp(String.raw`^(?!${AMOUNT})[=+\-@\t\r]`);
 
-function emptyCell(raw: string): boolean {
-  const value = raw.trim();
-  return !value || PLACEHOLDER.test(value);
-}
-
-function numericCore(raw: string): string {
-  return raw
-    .replace(/\s/g, "")
-    .replace(/^[^\d+\-−(]*/, "")
-    .replace(/[^\d.,)]*$/, "");
-}
-
-export function cellNumber(raw: string, decimal: Decimal): number | null {
-  let value = numericCore(raw);
-  if (!value) return null;
-  const negative = /^[-−]/.test(value) || /^\(.*\)$/.test(value);
-  value = value
-    .replace(/^[-−+(]/, "")
-    .replace(/\)$/, "")
-    .replaceAll(decimal === "," ? "." : ",", "");
-  if (decimal === ",") value = value.replace(",", ".");
-  if (!/^\d+(\.\d+)?$/.test(value)) return null;
-  const number = Number(value);
-  return negative ? -number : number;
-}
-
-export function columnDecimal(values: string[]): Decimal {
-  const cores = values.map(numericCore).filter(Boolean);
-  for (const value of cores) {
-    const lead = /^[-−+(]?0([.,])\d/.exec(value);
-    if (lead) return lead[1] as Decimal;
-    const dot = value.lastIndexOf(".");
-    const comma = value.lastIndexOf(",");
-    if (dot >= 0 && comma >= 0) return dot > comma ? "." : ",";
-    if (/,\d{1,2}$|,\d{4,}$/.test(value) || /\.\d{3}\./.test(value)) return ",";
-    if (/\.\d{1,2}$|\.\d{4,}$/.test(value) || /,\d{3},/.test(value)) return ".";
-  }
-  const grouped = cores
-    .filter((value) => /[.,]/.test(value))
-    .map((value) => /^[-−+(]?\d{1,3}([.,])\d{3}\)?$/.exec(value)?.[1]);
-  if (grouped.length && grouped.every((separator) => separator === grouped[0]) && grouped[0])
-    return grouped[0] === "." ? "," : ".";
-  return (1.5).toLocaleString().includes(",") ? "," : ".";
-}
-
-export function tableSignature(table: HTMLTableElement): string {
-  let hash = 0x811c9dc5;
-  for (const character of table.outerHTML) hash = Math.imul(hash ^ character.charCodeAt(0), 0x01000193);
-  return `${table.outerHTML.length}-${(hash >>> 0).toString(36)}`;
+export function columnNumbers(values: string[]): number[] | null {
+  const parts = values.map((value) => NUMBER.exec(value));
+  if (!parts.length || !parts.every((part) => part !== null)) return null;
+  const marked = parts.map((part) => part[3]!).filter((digits) => /[.,]/.test(digits));
+  const last = (digits: string) => Math.max(digits.lastIndexOf("."), digits.lastIndexOf(","));
+  const fractional = marked.find(
+    (digits) =>
+      (digits.includes(".") && digits.includes(",")) || digits.length - last(digits) !== 4 || digits.startsWith("0"),
+  );
+  const sample = fractional ?? marked[0] ?? ".";
+  const decimal = (sample[last(sample)] === ",") === Boolean(fractional) ? "," : ".";
+  const numbers = parts.map(([, sign, inner, digits]) => {
+    const number = Number(digits!.replaceAll(decimal === "," ? "." : ",", "").replace(",", "."));
+    return /[-−]/.test(sign! + inner!) ? -number : number;
+  });
+  return numbers.includes(NaN) ? null : numbers;
 }
 
 function cells(row: HTMLTableRowElement): string[] {
@@ -81,25 +55,12 @@ function tableRows(table: HTMLTableElement): string[][] {
   return [...table.rows].map(cells);
 }
 
-function inert(value: string): string {
-  if (!/^[=+\-@\t\r]/.test(value) || /^[-+]\d[\d.,]*%?$/.test(value)) return value;
-  return `'${value}`;
-}
-
-export function delimited(rows: string[][], separator: string): string {
-  const quote = (cell: string) => {
-    const value = inert(cell);
-    return value.includes(separator) || /["\n\r]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
-  };
-  return rows.map((row) => row.map(quote).join(separator)).join("\r\n");
-}
-
 export class TableBlock extends LitElement {
   static styles = css`
     :host {
       display: block;
-      position: relative;
       min-width: 0;
+      position: relative;
     }
     .tools {
       position: absolute;
@@ -108,12 +69,20 @@ export class TableBlock extends LitElement {
       display: flex;
       gap: 4px;
       opacity: 0;
+      pointer-events: none;
       transition: opacity 120ms;
       z-index: 1;
     }
     :host(:hover) .tools,
     :host(:focus-within) .tools {
       opacity: 1;
+      pointer-events: auto;
+    }
+    @media (hover: none) {
+      .tools {
+        opacity: 1;
+        pointer-events: auto;
+      }
     }
     button {
       font: 11px var(--app-font, system-ui);
@@ -124,14 +93,18 @@ export class TableBlock extends LitElement {
       padding: 2px 8px;
       cursor: pointer;
     }
+    button.copied > * {
+      display: none;
+    }
+    button.copied::after {
+      content: "Copied";
+    }
     button:hover {
       color: var(--foreground, #0b0b0b);
     }
-    .scroll {
-      overflow-x: auto;
-    }
   `;
 
+  source = "";
   private sortColumn = -1;
   private sort: Sort = "none";
   private observer?: MutationObserver;
@@ -141,6 +114,7 @@ export class TableBlock extends LitElement {
     this.addEventListener("click", this.onClick);
     this.addEventListener("keydown", this.onKeydown);
     addDocumentStyles();
+    csv ??= loadCsv();
     this.observer = new window.MutationObserver(() => {
       this.sortColumn = -1;
       this.sort = "none";
@@ -173,12 +147,16 @@ export class TableBlock extends LitElement {
 
   protected render(): TemplateResult {
     return html`<div class="tools">
-        <button type="button" @click=${() => void this.copy()} title="Copy as tab-separated text for spreadsheets">
-          Copy
+        <button
+          type="button"
+          @click=${(event: Event) => void this.copy(event.currentTarget as HTMLButtonElement)}
+          title="Copy as tab-separated text for spreadsheets"
+        >
+          <span>Copy</span>
         </button>
-        <button type="button" @click=${() => this.download()} title="Download as CSV">CSV</button>
+        <button type="button" @click=${() => void this.download()} title="Download as CSV">CSV</button>
       </div>
-      <div class="scroll"><slot></slot></div>`;
+      <slot></slot>`;
   }
 
   private table(): HTMLTableElement | null {
@@ -213,38 +191,31 @@ export class TableBlock extends LitElement {
     this.sortColumn = column;
     this.headers().forEach((header, index) => header.setAttribute("aria-sort", index === column ? this.sort : "none"));
     const key = (row: HTMLTableRowElement) => (row.cells[column]?.textContent ?? "").trim();
-    const filled = rows.map(key).filter((value) => !emptyCell(value));
-    const decimal = columnDecimal(filled);
-    const numeric = filled.length > 0 && filled.every((value) => cellNumber(value, decimal) !== null);
-    const number = (row: HTMLTableRowElement) =>
-      emptyCell(key(row)) ? -Infinity : (cellNumber(key(row), decimal) ?? -Infinity);
+    const filled = rows.filter((row) => !emptyCell(key(row)));
+    const numbers = columnNumbers(filled.map(key));
+    const rank = new Map(numbers?.map((number, i) => [filled[i]!, number]));
     const direction = this.sort === "descending" ? -1 : 1;
     rows.sort((a, b) => {
       if (this.sort === "none") return Number(a.dataset.order) - Number(b.dataset.order);
-      if (numeric) return direction * (number(a) - number(b) || 0);
+      if (numbers) return direction * ((rank.get(a) ?? -Infinity) - (rank.get(b) ?? -Infinity) || 0);
       return direction * key(a).localeCompare(key(b), undefined, { numeric: true, sensitivity: "base" });
     });
     body.append(...rows);
     this.observer?.takeRecords();
   }
 
-  private async copy(): Promise<void> {
-    const table = this.table();
-    if (!table) return;
-    await navigator.clipboard?.writeText(delimited(tableRows(table), "\t")).catch(() => undefined);
+  async delimited(delimiter: string): Promise<string> {
+    const { default: Papa } = await csv!;
+    return Papa.unparse(tableRows(this.table()!), { delimiter, escapeFormulae: FORMULA });
   }
 
-  private download(): void {
-    const table = this.table();
-    if (!table) return;
+  private async copy(button: HTMLButtonElement): Promise<void> {
+    await copyText(await this.delimited("\t"), button);
+  }
+
+  private async download(): Promise<void> {
     const decimalComma = (1.5).toLocaleString().includes(",");
-    const csv = `\uFEFF${delimited(tableRows(table), decimalComma ? ";" : ",")}`;
-    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "table.csv";
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadText("table.csv", `\uFEFF${await this.delimited(decimalComma ? ";" : ",")}`, "text/csv;charset=utf-8");
   }
 }
 

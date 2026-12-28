@@ -1,14 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
+import { createMemoryDeliveryStore } from "../src/delivery/delivery-store.ts";
 import type { SlackIdentityMode, SlackUser } from "../src/slack/identity.ts";
 import { externalSlackNamespace } from "../src/slack/external-access.ts";
 import { createSlackDeliverer } from "../src/slack/deliveries.ts";
 import { createSurfaceRegistry } from "../src/surfaces/registry.ts";
 import { createSlackSurface } from "../src/surfaces/slack/adapter.ts";
 import type { DeliveryProvenance } from "../src/types.ts";
+import { noCachedMessages as surfaceCache } from "./support/single-process.ts";
 
-const slackSurface = () => createSlackSurface({ deliveries: createDeliveryStore() });
+const slackSurface = () => createSlackSurface({ deliveries: createMemoryDeliveryStore(), surfaceCache });
 
 const provenance = (sourceThreadRef: string): DeliveryProvenance => ({
   trigger: "cron",
@@ -52,8 +53,8 @@ test("slack adapter principals carry the classified slack identity", () => {
 });
 
 test("slack adapter post enqueues provenance, attachments and account routing", async () => {
-  const deliveries = createDeliveryStore();
-  const surface = createSlackSurface({ deliveries });
+  const deliveries = createMemoryDeliveryStore();
+  const surface = createSlackSurface({ deliveries, surfaceCache });
   const attachments = [{ name: "a.txt", mimetype: "text/plain", sizeBytes: 1, blobId: "blob-1" }];
   await surface.post(
     {
@@ -90,8 +91,8 @@ test("slack adapter post enqueues provenance, attachments and account routing", 
 test("slack drainer delivers adapter posts under an external policy namespace only in their workspace", async () => {
   const policy = { companyDomains: ["company.example"], companyTeamIds: ["TCOMPANY"], serviceCredentials: [] };
   const namespace = externalSlackNamespace("TPARTNER", policy);
-  const deliveries = createDeliveryStore();
-  const surface = createSlackSurface({ deliveries });
+  const deliveries = createMemoryDeliveryStore();
+  const surface = createSlackSurface({ deliveries, surfaceCache });
   const ref = { surface: "slack", account: "partner", policyNamespace: namespace, kind: "channel" as const };
   await surface.post(
     { ...ref, workspace: "TPARTNER", container: "CSHARED" },

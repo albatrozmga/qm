@@ -15,7 +15,7 @@ import type { UserLink, UserLinkStore } from "../src/identity/user-store.ts";
 import { configStoreMaps, createConfigStore } from "../src/resolution/config-store.ts";
 import { createSpendLimits } from "../src/ratelimit/spend-limits.ts";
 import { createAdminGrantStore, type AdminGrant } from "../src/admin/admin-grant-store.ts";
-import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
+import { createMemoryDeliveryStore } from "../src/delivery/delivery-store.ts";
 import { createEngagedRegistry } from "../src/wake/engaged-registry.ts";
 import { scopeId } from "../src/types.ts";
 import { partition, tenantMap } from "./support/tenant-map.ts";
@@ -47,14 +47,32 @@ function tenantLinks(): UserLinkStore {
     async links() {
       return [...own().values()];
     },
+    async ensure(aliases) {
+      return new Map(aliases.map((alias) => [alias, randomUUID()]));
+    },
     async link(link) {
-      own().set(link.principalId, link);
-      return link;
+      const row = { ...link, userId: randomUUID() };
+      own().set(link.principalId, row);
+      return row;
     },
     async unlink(aliasId) {
       const row = own().get(aliasId) ?? null;
       own().delete(aliasId);
       return row;
+    },
+    async linksFor(_tenant, aliasIds) {
+      return aliasIds.flatMap((id) => own().get(id) ?? []);
+    },
+    async linksWithOrigin(_tenant, origin) {
+      return [...own().values()].filter((row) => row.origin === origin);
+    },
+    async relink(_tenant, unlink, links) {
+      for (const id of unlink) own().delete(id);
+      return links.map((link) => {
+        const row = { ...link, userId: randomUUID() };
+        own().set(link.principalId, row);
+        return row;
+      });
     },
   };
 }
@@ -124,7 +142,7 @@ test("a failing listener does not stop the others", () => {
 });
 
 test("delivery enqueue listeners hear only their own tenant's deliveries", async () => {
-  const store = createDeliveryStore();
+  const store = createMemoryDeliveryStore();
   const heard: string[] = [];
   withTenant(A, () => store.onEnqueue((type) => heard.push(`a:${type}`)));
   withTenant(B, () => store.onEnqueue((type) => heard.push(`b:${type}`)));
@@ -234,6 +252,7 @@ function mcpStore(servers: Record<string, McpServer[]>): McpServerStore & { list
     async put() {
       for (const listener of listeners) listener();
     },
+    async merge() {},
     async delete() {},
     onChange(listener) {
       listeners.add(listener);
@@ -434,9 +453,9 @@ test("Slack mention names stay with their tenant; the env bot identity is proces
     "hi <@UB>",
   );
   setDefaultBotIdentity({ username: "Bot" });
-  assert.deepEqual(botIdentityArgs(), { username: "Bot" });
+  assert.deepEqual(botIdentityArgs(undefined, undefined), { username: "Bot" });
   assert.deepEqual(
-    withTenant(B, () => botIdentityArgs()),
+    withTenant(B, () => botIdentityArgs(undefined, undefined)),
     { username: "Bot" },
   );
   setDefaultBotIdentity(undefined);

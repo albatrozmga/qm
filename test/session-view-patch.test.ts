@@ -7,18 +7,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { createInsecureTestServer } from "../src/api/server.ts";
-import { type BuiltApp } from "../src/wiring.ts";
-import { buildApp } from "./support/build-app.ts";
+import { type Core } from "../src/wiring.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import type { Session } from "../src/types.ts";
 import { testConfig } from "./support/test-config.ts";
 
-function start(): { base: string; built: BuiltApp; close: () => Promise<void> } {
+function start(): { base: string; built: Core; close: () => Promise<void> } {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "session-view-patch-")) }));
-  const server = createInsecureTestServer(built.app, {
-    config: built.config,
-    admin: built.admin,
-    auditLog: built.auditLog,
-  });
+  const server = createInsecureTestServer(built.app, testCore(built));
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
   return { base, built, close: () => new Promise<void>((r) => server.close(() => r())) };
@@ -53,27 +49,6 @@ async function patch(
   const parsed = (await r.json()) as { session?: Session; message?: string };
   return { status: r.status, ...parsed };
 }
-
-test("POST /v1/sessions/:id/delete soft-deletes then 404s on repeat", async () => {
-  const srv = start();
-  try {
-    const id = await newSession(srv.base, "web:U1:delete-route");
-    const post = (body: Record<string, unknown>) =>
-      fetch(`${srv.base}/v1/sessions/${encodeURIComponent(id)}/delete`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
-
-    assert.equal((await post({})).status, 400, "principalId is required");
-    const ok = await post({ principalId: "U1" });
-    assert.equal(ok.status, 200);
-    assert.deepEqual(await ok.json(), { ok: true });
-    assert.equal((await post({ principalId: "U1" })).status, 404, "already deleted");
-  } finally {
-    await srv.close();
-  }
-});
 
 test("POST /v1/sessions/:id pins and colors the viewer's row; null clears; casing normalizes", async () => {
   const srv = start();
@@ -127,6 +102,30 @@ test("surface session route marks a conversation unread and read", async () => {
     assert.equal(read.status, 200);
     assert.equal(read.session?.unread ?? false, false);
     assert.equal((await patch(srv.base, id, { principalId: "U1", unread: "yes" })).status, 400);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("DELETE /v1/sessions/:id permanently deletes the viewer's own chat and nobody else's", async () => {
+  const srv = start();
+  const remove = (id: string, principalId?: string) =>
+    fetch(`${srv.base}/v1/sessions/${id}`, {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ principalId }),
+    });
+  try {
+    const id = await newSession(srv.base, "web:U1:delete-me");
+    assert.equal((await remove(id)).status, 400);
+    assert.equal((await remove(id, "intruder")).status, 404);
+    assert.ok(await srv.built.sessions.get(id));
+
+    const deleted = await remove(id, "U1");
+    assert.equal(deleted.status, 200);
+    assert.deepEqual(await deleted.json(), { deleted: true });
+    assert.equal((await srv.built.sessions.get(id)) ?? null, null);
+    assert.equal((await remove(id, "U1")).status, 404);
   } finally {
     await srv.close();
   }

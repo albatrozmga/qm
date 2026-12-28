@@ -6,9 +6,7 @@ export interface TriggerBase {
   ownerScopeId: ScopeId;
   owner: string;
   createdBy: string;
-  ownerConsentedAt?: number;
   botActor?: boolean;
-  taskAuthor?: "automation";
   destination?: Destination;
   enabled: boolean;
   createdAt: number;
@@ -19,6 +17,7 @@ export interface CronSchedule {
   cron?: string;
   timezone?: string;
   everyMs?: number;
+  until?: number;
   firstFireAt?: number;
 }
 
@@ -47,6 +46,10 @@ export interface CronFireNote {
 }
 
 export interface Cron extends TriggerBase {
+  watchKey?: string;
+  watchedHeadSha?: string;
+  watchSubmitSha?: string;
+  directMergeClaimed?: true;
   runtime?: RuntimeChoice | null;
   schedule: CronSchedule;
   nextFireAt?: number;
@@ -69,7 +72,6 @@ export interface Cron extends TriggerBase {
 export interface CronOrigin {
   personaId?: string;
   persona?: WornPersona;
-  project?: { id: string; name: string };
 }
 
 interface WebhookVerification {

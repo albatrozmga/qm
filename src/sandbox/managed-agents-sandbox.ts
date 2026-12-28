@@ -5,7 +5,7 @@ import type { DurableMap } from "../persistence/durable-map.ts";
 import { createKeyedQueue } from "../util/async.ts";
 import { swallowAs, errMessage } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
-import { nonInteractiveShellPrefix, DROPPED_PROXY_ENV, forceThroughProxyEnv } from "./sandbox-env.ts";
+import { commandScript, turnEnv, LINK_DEV_FD_IF_MISSING, WORKSPACE_BASENAME } from "./sandbox-env.ts";
 import { createExecProcessSessions, type ExecProcessIo } from "./exec-process-session.ts";
 import { createLayerToolInstaller } from "./layer-tool-install.ts";
 import type { LayerInstallFile } from "../deployment/load-layer.ts";
@@ -21,7 +21,7 @@ import {
   ephemeralCredLinkPaths,
   type CredentialPathSpec,
 } from "../credentials/resident-paths.ts";
-import { killableScript, killScript } from "./exec-kill.ts";
+import { runAbortable } from "./exec-kill.ts";
 import { hasParentPathSegment, visibleNotInstalled, visibleTools } from "./sandbox.ts";
 import { sandboxScopeName } from "./exec-sandbox-base.ts";
 import {
@@ -35,6 +35,7 @@ import {
   attemptSnapshot,
   createHomeSnapshotOps,
   HOME_SNAPSHOT_PRUNE,
+  homeRestoreFor,
   isJobComputerScope,
   snapshotDue,
   type HomeSnapshotStore,
@@ -49,12 +50,12 @@ import type {
   Sandbox,
   SandboxHandle,
   TeardownOptions,
+  ImageFor,
 } from "./sandbox.ts";
 
 const WORKSPACE_ROOT = "/workspace";
 const HOME_DIR = `${WORKSPACE_ROOT}/home`;
 const TRANSFER_RELAY_BASENAME = ".qm-transfer.";
-const WORKSPACE_BASENAME = "workspace";
 const HOME_TAR = `${HOME_DIR}/.qm-home.tar`;
 const EGRESS_FORWARD_DIR = `${WORKSPACE_ROOT}/.qm-egress`;
 const EGRESS_FORWARD_PORT = 3129;
@@ -82,7 +83,7 @@ function egressForwardInstallScript(egressProxyUrl: string): string {
 const EGRESS_FORWARD_ENSURE = [
   `if [ -z "\${HTTPS_PROXY:-\${https_proxy:-}}" ]; then echo "egress: this computer was created before the egress proxy was required, so its traffic can't be forced through it. Retire it and create a new one (export any files you need first)." >&2; exit 1; fi;`,
   `if ! ${FORWARD_RUNNING}; then`,
-  `old=$(cat ${FORWARD_DIR}/pid 2>/dev/null); grep -qs forward- "/proc/$old/cmdline" && ! grep -qs ${FORWARD_SCRIPT} "/proc/$old/cmdline" && kill "$old" && sleep 0.2;`,
+  `old=$(cat ${FORWARD_DIR}/pid 2>/dev/null || true); grep -qs forward- "/proc/$old/cmdline" && ! grep -qs ${FORWARD_SCRIPT} "/proc/$old/cmdline" && kill "$old" && sleep 0.2;`,
   `(setsid nohup node ${FORWARD_DIR}/${FORWARD_SCRIPT} ${FORWARD_DIR} ${EGRESS_FORWARD_PORT} >${FORWARD_DIR}/log 2>&1 </dev/null &);`,
   `i=0; until ${FORWARD_RUNNING} || [ $i -ge ${EGRESS_FORWARD_READY_POLLS} ]; do sleep 0.1; i=$((i+1)); done;`,
   `${FORWARD_RUNNING} || { echo "egress forwarder did not start: $(tail -c 1000 ${FORWARD_DIR}/log 2>/dev/null)" >&2; exit 1; };`,
@@ -95,6 +96,7 @@ function transfersDirectly(absPath: string): boolean {
 
 export interface StoredManagedAgentsSandbox extends SnapshotBookkeeping {
   sessionId: string;
+  hydrationPending?: boolean;
   sandboxId: string;
   preservationState?: "running" | "paused" | "pause_failed";
   preservationError?: string;
@@ -106,6 +108,7 @@ export interface StoredManagedAgentsSandbox extends SnapshotBookkeeping {
 }
 
 export interface ManagedAgentsSandboxOptions extends BlobStagingOptions {
+  imageFor?: ImageFor;
   client: ManagedAgentsClient;
   namePrefix?: string;
   defaultTimeoutSec?: number;
@@ -143,6 +146,12 @@ export function createManagedAgentsSandbox(opts: ManagedAgentsSandboxOptions): S
         label: "do-managed-agents",
         homeDir: HOME_DIR,
         homeTarPath: HOME_TAR,
+        ...(opts.egressProxyUrl
+          ? {
+              network: { ...opts, egressProxyUrl: `http://127.0.0.1:${EGRESS_FORWARD_PORT}` },
+              prepareNetwork: `${egressForwardInstallScript(opts.egressProxyUrl)}; ${EGRESS_FORWARD_ENSURE}`,
+            }
+          : {}),
         prunePaths: [
           ...SNAPSHOT_PRUNE,
           ...ephemeralCredLinkPaths(opts.credentialPaths ?? []).map(({ rel }) => `./${rel}`),
@@ -208,14 +217,12 @@ export function createManagedAgentsSandbox(opts: ManagedAgentsSandboxOptions): S
     if (previous && previous !== captured.checkpointId) await forgetCheckpoint(scope, session, previous);
   }
 
-  const hydrateHome = async (scope: string, session: ManagedAgentsSession): Promise<boolean> =>
-    homeSnapshots ? homeSnapshots.hydrateHome(scope, session) : false;
-
-  const recordSession = (scope: string, session: ManagedAgentsSession, createdAtMs: number): Promise<void> =>
+  const recordSession = (scope: string, session: ManagedAgentsSession, hydrationPending = false): Promise<void> =>
     store.put(scope, {
+      ...(hydrationPending ? { hydrationPending } : {}),
       sessionId: session.sessionId,
       sandboxId: session.sandboxId,
-      createdAtMs,
+      createdAtMs: Date.now(),
       preservationState: "running",
     });
 
@@ -239,7 +246,12 @@ export function createManagedAgentsSandbox(opts: ManagedAgentsSandboxOptions): S
       if (cached) return pauseFailed.delete(name) ? adopt(cached) : { session: cached, coldStart: false };
 
       const stored = await store.get(scope);
-      if (stored) {
+      const restore = homeRestoreFor(scope, homeSnapshots, stored?.hydrationPending);
+      if (stored?.hydrationPending) {
+        await client.kill(stored.sessionId).catch((err: unknown) => {
+          if (!(err instanceof ManagedAgentsSandboxGoneError)) throw err;
+        });
+      } else if (stored) {
         try {
           onStatus?.("Resuming the sandbox…");
           const session = await client.connect(stored.sessionId);
@@ -249,10 +261,11 @@ export function createManagedAgentsSandbox(opts: ManagedAgentsSandboxOptions): S
         }
       }
 
-      for (const summary of await client.list(name)) {
+      const listed = stored?.hydrationPending ? [] : await client.list(name);
+      for (const summary of listed) {
         try {
           const session = await client.connect(summary.sessionId);
-          await recordSession(scope, session, Date.now());
+          await recordSession(scope, session);
           return await adopt(session);
         } catch (err) {
           if (!(err instanceof ManagedAgentsSandboxGoneError)) throw err;
@@ -260,12 +273,12 @@ export function createManagedAgentsSandbox(opts: ManagedAgentsSandboxOptions): S
       }
 
       onStatus?.("Creating the sandbox…");
-      const session = await client.create({ name, ...egressAllow });
-      sessionByName.set(name, session);
-      await recordSession(scope, session, Date.now());
+      const template = await opts.imageFor?.(scope);
+      const session = await client.create({ name, ...egressAllow, ...(template ? { template } : {}) });
+      await recordSession(scope, session, !!restore);
       let hydrated: boolean;
       try {
-        hydrated = await hydrateHome(scope, session);
+        hydrated = restore ? await restore(session) : false;
       } catch (e) {
         reportError("sandbox_hydrate", "hydrate_failed", errMessage(e), scope);
         sessionByName.delete(name);
@@ -279,6 +292,8 @@ export function createManagedAgentsSandbox(opts: ManagedAgentsSandboxOptions): S
           },
         );
       }
+      if (restore) await store.merge(scope, { hydrationPending: undefined });
+      sessionByName.set(name, session);
       return { session, coldStart: !hydrated };
     });
   }
@@ -465,13 +480,7 @@ export function createManagedAgentsSandbox(opts: ManagedAgentsSandboxOptions): S
         ({ coldStart } = await ensureSession(scope, name, provOpts?.onStatus));
       }
 
-      const forceEgress = !!opts.egressProxyUrl && !!provOpts?.egressToken;
-      const turnEnv = Object.fromEntries(
-        Object.entries(provOpts?.env ?? {}).filter(([k]) => !DROPPED_PROXY_ENV.has(k)),
-      );
-      const env = forceEgress
-        ? forceThroughProxyEnv(`http://127.0.0.1:${EGRESS_FORWARD_PORT}`, provOpts!.egressToken!, turnEnv)
-        : turnEnv;
+      const env = turnEnv(opts.egressProxyUrl && `http://127.0.0.1:${EGRESS_FORWARD_PORT}`, provOpts);
       const handle: SandboxHandle = {
         id: name,
         rootDir: workspaceDir,
@@ -484,9 +493,12 @@ export function createManagedAgentsSandbox(opts: ManagedAgentsSandboxOptions): S
       try {
         const credLinks = scratch ? "" : ` && ${ephemeralCredLinkScript(HOME_DIR, opts.credentialPaths ?? [])}`;
         const forward = opts.egressProxyUrl ? ` && ${egressForwardInstallScript(opts.egressProxyUrl)}` : "";
-        const prep = await execRaw(name, `mkdir -p ${shq(workspaceDir)}${credLinks}${forward}`, 60);
-        if (prep.code !== 0)
-          throw new Error(`do-managed-agents provision prep failed: ${(prep.stderr || prep.stdout).slice(0, 200)}`);
+        const prep = await execRaw(
+          name,
+          `mkdir -p ${shq(workspaceDir)}${credLinks}${forward}${LINK_DEV_FD_IF_MISSING}`,
+          60,
+        );
+        if (prep.code !== 0) throw new Error(`do-managed-agents provision prep failed: ${prep.stderr || prep.stdout}`);
 
         await installLayerTools?.({
           exec: (script, t) => execRaw(name, script, t),
@@ -502,26 +514,14 @@ export function createManagedAgentsSandbox(opts: ManagedAgentsSandboxOptions): S
 
     async run(handle, command, execOpts?: ExecOptions): Promise<ExecResult> {
       const timeoutSec = execOpts?.timeoutMs ? Math.ceil(execOpts.timeoutMs / 1000) : defaultTimeoutSec;
-      const exports = Object.entries(handle.env ?? {})
-        .map(([k, v]) => `export ${k}=${shq(v)}`)
-        .join("; ");
-      const script = `${nonInteractiveShellPrefix()}${exports ? exports + "; " : ""}cd ${handle.rootDir} 2>/dev/null; ${command}`;
-      const signal = execOpts?.signal;
-      if (!signal) return execNetworked(handle.id, script, timeoutSec);
-      const killUid = randomUUID();
-      const fireKill = (): void => {
-        execRaw(handle.id, killScript(killUid), 15).catch(
-          swallowAs("managed-agents-sandbox: kill in-flight exec", undefined),
-        );
-      };
-      signal.throwIfAborted();
-      const onAbort = (): void => fireKill();
-      signal.addEventListener("abort", onAbort, { once: true });
-      try {
-        return await execNetworked(handle.id, killableScript(script, killUid), timeoutSec);
-      } finally {
-        signal.removeEventListener("abort", onAbort);
-      }
+      const script = commandScript(handle, command);
+      return runAbortable(
+        execOpts?.signal,
+        script,
+        (s) => execNetworked(handle.id, s, timeoutSec),
+        (s) => execRaw(handle.id, s, 15),
+        "managed-agents-sandbox",
+      );
     },
 
     async writeFileBytes(handle, relPath, data): Promise<void> {
@@ -567,7 +567,7 @@ export function createManagedAgentsSandbox(opts: ManagedAgentsSandboxOptions): S
             }
           }
           if (session) {
-            await snapshotHome(scopeId, session);
+            if (!stored.hydrationPending) await snapshotHome(scopeId, session);
             await session.kill();
           }
           sessionByName.delete(name);
@@ -596,12 +596,6 @@ export function createManagedAgentsSandbox(opts: ManagedAgentsSandboxOptions): S
           preservationState: "running",
           preservationError: undefined,
         });
-        reportError(
-          "agent_computer",
-          "checkpoint_restored",
-          `session ${stored.sessionId}: restored checkpoint ${checkpointId} onto sandbox ${restored.sandboxId}`,
-          scopeId,
-        );
       });
     },
 
@@ -633,17 +627,17 @@ export function createManagedAgentsSandbox(opts: ManagedAgentsSandboxOptions): S
           };
         scopeByName.set(name, scopeId);
         const session = sessionByName.get(name) ?? (await client.connect(stored.sessionId));
-        const r = await session.runCommand("echo responsive", { timeoutMs: 30_000 });
+        const r = await session.runCommand("true", { timeoutMs: 30_000 });
         return {
           machine,
           recovery,
           provisioned: true,
-          guestResponsive: r.exitCode === 0 && r.stdout.trim() === "responsive",
+          guestResponsive: r.exitCode === 0,
         };
       } catch (e) {
         return {
           recovery,
-          machine: `${machine} (${errMessage(e).slice(0, 120)})`,
+          machine: `${machine} (${errMessage(e)})`,
           provisioned: !(e instanceof ManagedAgentsSandboxGoneError),
           guestResponsive: false,
         };

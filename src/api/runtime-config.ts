@@ -1,10 +1,11 @@
-import { errMessage, swallow } from "../util/errors.ts";
+import { errMessage, reportFailureAs, swallow } from "../util/errors.ts";
 import { GENERIC_FAILURE_CLAUSE } from "../../plugins/chassis/src/failure-copy.ts";
 import { conversationScope } from "../resolution/resolution-service.ts";
 import { NonRetryableTurnError } from "../core/turn-error.ts";
 import type { TurnRuntimePurpose } from "../resolution/config-store.ts";
-import { resolveRuntimeChoice } from "../agent/runtime-choice.ts";
-import { resolveIndividualAuthRouting } from "../core/individual-auth-routing.ts";
+import { usesModelPicker } from "../core/turn-options.ts";
+import { resolveRuntimeChoice, storedChoice } from "../agent/runtime-choice.ts";
+import { resolveIndividualAuthRouting, type IndividualAuthRouting } from "../core/individual-auth-routing.ts";
 import { gatewayModelCatalog } from "../model/gateway-models.ts";
 import type { AppDeps } from "./app-types.ts";
 import type { ScopeId, TurnRequest } from "../types.ts";
@@ -18,6 +19,7 @@ import {
   modelCatalogFor,
   modelOfferedInWebui,
   modelUnavailableReason,
+  supportedEffortLevel,
   thinkingLevelsFor,
   codexProviderModelId,
   codexSubscriptionModelId,
@@ -29,14 +31,14 @@ import {
 } from "../model/pi-models.ts";
 import { builtInModelCatalog, selectableCatalog, selectableModelCatalog } from "../model/model-catalog.ts";
 import type { RuntimeChoice } from "../agent/agent.ts";
-import { modelBilling } from "../model/model-route.ts";
+import { accountSource, modelBilling, type ModelRoutes } from "../model/model-route.ts";
 
 export type RuntimeDeps = Partial<
   Pick<
     AppDeps,
     "config" | "providerKeys" | "modelCredentials" | "modelCredentialFetch" | "refreshModels" | "userModelCredentials"
   >
-> & { baseModelDefault?: string };
+> & { baseModelDefault?: string; modelRoutes?: Pick<ModelRoutes, "companyPayers"> };
 
 export function runtimeFallback(ctx: { deps: RuntimeDeps }): RuntimeChoice {
   const gatewayIds = gatewayModelCatalog(true).map((model) => model.id);
@@ -70,40 +72,59 @@ export async function withAppEditRuntime<T extends { models: string[] }>(
   return body;
 }
 
-export async function userRuntimeConfigBody(ctx: { deps: RuntimeDeps }, scope: ScopeId, actorId: string) {
+export async function personalRuntimeAccess(ctx: { deps: RuntimeDeps }, actorId: string) {
   const account = await ctx.deps.config?.getModelAccountDurable(actorId);
   const store = ctx.deps.userModelCredentials;
-  if (!store || !account || account === "company") return runtimeConfigBody(ctx, scope);
+  if (!store || !account || account === "company") return undefined;
   const [anthropic, openai] = await Promise.all([
     account === "openai" ? null : store.get(actorId, "anthropic"),
     account === "anthropic" ? null : store.get(actorId, "openai"),
   ]);
-  const snapshot = await runtimeConfigBody(ctx, scope, async (choice) => {
-    const route = resolveIndividualAuthRouting(anthropic, openai, choice.modelId);
-    return route?.model === choice.modelId ? null : "account_runtime_unavailable";
-  });
-  const route = resolveIndividualAuthRouting(anthropic, openai, snapshot.effective.modelId);
+  return {
+    route: (modelId: string) => resolveIndividualAuthRouting(anthropic, openai, modelId),
+    authorize: async (choice: RuntimeChoice) =>
+      resolveIndividualAuthRouting(anthropic, openai, choice.modelId)?.model === choice.modelId
+        ? null
+        : "account_runtime_unavailable",
+  };
+}
+
+export function withPersonalSources<T extends { modelCatalog: Record<string, object> }>(
+  snapshot: T,
+  route: (modelId: string) => IndividualAuthRouting,
+): T {
+  const modelCatalog = Object.fromEntries(
+    Object.entries(snapshot.modelCatalog).map(([id, meta]) => {
+      const routed = route(id);
+      return [
+        id,
+        routed ? { ...meta, source: accountSource("Personal", routed.provider, routed.kind === "oauth") } : meta,
+      ];
+    }),
+  );
+  return { ...snapshot, modelCatalog };
+}
+
+export async function userRuntimeConfigBody(ctx: { deps: RuntimeDeps }, scope: ScopeId, actorId: string) {
+  const access = await personalRuntimeAccess(ctx, actorId);
+  if (!access) return runtimeConfigBody(ctx, scope);
+  const snapshot = withPersonalSources(await runtimeConfigBody(ctx, scope, access.authorize), access.route);
+  const route = access.route(snapshot.effective.modelId);
   if (!route?.model || !snapshot.models.includes(route.model)) return snapshot;
   const { unavailableReason: _, ...available } = snapshot;
   return {
     ...available,
-    effective: {
+    effective: effectiveChoice({
       ...snapshot.effective,
       modelId: route.model,
-      effortLevel: thinkingLevelsFor(route.model).includes(snapshot.effective.effortLevel ?? "auto")
-        ? snapshot.effective.effortLevel
-        : "auto",
       fastMode: snapshot.effective.fastMode === true && fastModeModelIds().includes(route.model),
-    },
+    }),
   };
 }
 
-function storedChoice(stored: RuntimeChoice): RuntimeChoice {
-  return {
-    modelId: stored.modelId,
-    ...(stored.effortLevel ? { effortLevel: stored.effortLevel } : {}),
-    ...(typeof stored.fastMode === "boolean" ? { fastMode: stored.fastMode } : {}),
-  };
+function effectiveChoice(choice: RuntimeChoice): RuntimeChoice {
+  const effortLevel = supportedEffortLevel(choice.modelId, choice.effortLevel ?? "auto") ?? "auto";
+  return { ...storedChoice(choice), ...(choice.effortLevel ? { effortLevel } : {}) };
 }
 
 export async function runtimeConfigBody(
@@ -171,8 +192,14 @@ export async function runtimeConfigBody(
   }
   const billing = (id: string) =>
     modelBilling(!!managedKeys.modelIds?.has(companyModelId(id, managedKeys)), !!authorizeChoice);
+  const catalog = Object.entries(modelCatalogFor(new Set(models)));
+  const payers = authorizeChoice
+    ? undefined
+    : await ctx.deps.modelRoutes
+        ?.companyPayers(catalog.map(([id]) => id))
+        .catch(reportFailureAs("runtime config: model sources unavailable", undefined));
   const modelCatalog = Object.fromEntries(
-    Object.entries(modelCatalogFor(new Set(models))).map(([id, meta]) => [id, { ...meta, billing: billing(id) }]),
+    catalog.map(([id, meta]) => [id, { ...meta, ...(payers?.[id] ?? { billing: billing(id) }) }]),
   );
   return {
     scopeId: scope,
@@ -181,7 +208,7 @@ export async function runtimeConfigBody(
     modelCatalog,
     orgDefault,
     scopeOverride,
-    effective: storedChoice(effective),
+    effective: effectiveChoice(effective),
     ...(!models.includes(effective.modelId)
       ? {
           unavailableReason:
@@ -208,11 +235,12 @@ export async function availableRuntimeError(
   scope: ScopeId,
   choice: RuntimeChoice,
   purpose?: TurnRuntimePurpose,
+  authorizeChoice?: (choice: RuntimeChoice) => Promise<string | null>,
 ): Promise<string | null> {
   await ctx.deps.refreshModels?.();
   let reason: string;
   try {
-    const choices = await runtimeConfigBody(ctx, scope, undefined, purpose, choice);
+    const choices = await runtimeConfigBody(ctx, scope, authorizeChoice, purpose, choice);
     if (choices.models.includes(choice.modelId))
       return validateRuntimeChoice({
         ...choice,
@@ -226,7 +254,7 @@ export async function availableRuntimeError(
   }
   const head = `${choice.modelId} can't run here (${reason}). Pick from this list rather than guessing another model: the default`;
   try {
-    const { effective, models } = await runtimeConfigBody(ctx, scope, undefined, purpose);
+    const { effective, models } = await runtimeConfigBody(ctx, scope, authorizeChoice, purpose);
     return `${head}, ${effective.modelId}${models.length ? `, or one of: ${models.join(", ")}` : ""}.`;
   } catch (listError) {
     return `${head} (listing usable models failed: ${errMessage(listError)}).`;
@@ -238,11 +266,14 @@ export async function requestedRuntimeError(
   scope: ScopeId,
   requested: Partial<RuntimeChoice>,
   purpose?: TurnRuntimePurpose,
+  authorizeChoice?: (choice: RuntimeChoice) => Promise<string | null>,
 ): Promise<string | null> {
-  const { effective } = await runtimeConfigBody(ctx, scope, undefined, purpose, requested).catch((error: unknown) => {
-    if (!(error instanceof NonRetryableTurnError)) throw error;
-    return runtimeConfigBody(ctx, scope, undefined, purpose);
-  });
+  const { effective } = await runtimeConfigBody(ctx, scope, authorizeChoice, purpose, requested).catch(
+    (error: unknown) => {
+      if (!(error instanceof NonRetryableTurnError)) throw error;
+      return runtimeConfigBody(ctx, scope, authorizeChoice, purpose);
+    },
+  );
   return availableRuntimeError(
     ctx,
     scope,
@@ -251,6 +282,7 @@ export async function requestedRuntimeError(
       modelId: requested.modelId ?? effective.modelId,
     },
     purpose,
+    authorizeChoice,
   );
 }
 
@@ -288,7 +320,7 @@ export async function turnModelRefusal(
     const error = await requestedRuntimeError({ deps }, scope, requested, purpose);
     if (error) return error;
   }
-  if (req.surface !== "web") return null;
+  if (!usesModelPicker(req)) return null;
   if (individualAuth) {
     if (!req.model) return null;
     const available = await userRuntimeConfigBody({ deps }, scope, actorId);
@@ -296,9 +328,7 @@ export async function turnModelRefusal(
     return validateWebTurnModelOptions(req, available.models);
   }
   const fallback = deps.runtimeFallback ?? { modelId: defaultModel() };
-  const providers = deps.modelCredentials
-    ? await deps.modelCredentials.availability()
-    : (deps.providerKeys ?? deps.modelProviders);
+  const providers = deps.modelCredentials ? await deps.modelCredentials.availability() : deps.providerKeys;
   const hydrate = async () =>
     deps.modelCredentials && providers?.openrouter ? selectableModelCatalog(deps.modelCredentialFetch) : undefined;
   const modelCredentials = deps.modelCredentials && { ...deps.modelCredentials, availability: async () => providers! };

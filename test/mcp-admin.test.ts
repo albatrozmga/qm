@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { createInsecureTestServer } from "../src/api/server.ts";
-import { buildApp } from "./support/build-app.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
 import { createMcpServerStore, type McpServer } from "../src/mcp/mcp-server-store.ts";
 import { loopbackFetch, startMcpTestServer } from "./support/mcp-test-server.ts";
@@ -22,11 +22,7 @@ test("MCP admin validates and preserves credential scope, without returning secr
   const dir = await mkdtemp(join(tmpdir(), "mcp-admin-"));
   const built = buildApp(testConfig({ dataDir: dir }));
   const store = createMcpServerStore(testMap<McpServer>());
-  const server = createInsecureTestServer(built.app, {
-    admin: built.admin,
-    auditLog: built.auditLog,
-    mcpServers: store,
-  });
+  const server = createInsecureTestServer(built.app, { ...testCore(built), mcpServers: store });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(async () => {
@@ -226,11 +222,7 @@ test("MCP admin accepts per-user OAuth servers, discovers endpoints only from pu
   const dir = await mkdtemp(join(tmpdir(), "mcp-admin-oauth-"));
   const built = buildApp(testConfig({ dataDir: dir }));
   const store = createMcpServerStore(testMap<McpServer>());
-  const server = createInsecureTestServer(built.app, {
-    admin: built.admin,
-    auditLog: built.auditLog,
-    mcpServers: store,
-  });
+  const server = createInsecureTestServer(built.app, { ...testCore(built), mcpServers: store });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(async () => {
@@ -338,15 +330,14 @@ test("MCP admin accepts per-user OAuth servers, discovers endpoints only from pu
   assert.deepEqual(record.oauthScopes, ["a", "b"]);
 });
 
-test("MCP admin save stores the server's own description from the probe", async (t) => {
+test("MCP admin save takes the server's text from the probe, replacing an about saved before instructions had their own field", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mcp-admin-about-"));
   const built = buildApp(testConfig({ dataDir: dir }));
   const store = createMcpServerStore(testMap<McpServer>());
   const service = createMcpToolService({ fetch: loopbackFetch, servers: store, refreshIntervalMs: 3600_000 });
   const remote = await startMcpTestServer(t, { instructions: "Search and update CRM records.\nAlways query first." });
   const server = createInsecureTestServer(built.app, {
-    admin: built.admin,
-    auditLog: built.auditLog,
+    ...testCore(built),
     mcpServers: store,
     mcpToolService: service,
   });
@@ -357,12 +348,18 @@ test("MCP admin save stores the server's own description from the probe", async 
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
   });
+  const url = `${remote.url}/mcp`;
+  await store.put({ id: "crm", name: "CRM", url, auth: "none", about: "Search and update CRM records." } as McpServer);
   const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/admin/mcp-servers/crm`, {
     method: "PUT",
     headers: ADMIN,
-    body: JSON.stringify({ url: `${remote.url}/mcp` }),
+    body: JSON.stringify({ url }),
   });
   assert.equal(res.status, 200);
   assert.deepEqual(((await res.json()) as { tools: string[] }).tools, ["query", "update"]);
-  assert.equal((await store.get("crm"))!.about, "Search and update CRM records.\nAlways query first.");
+  const { about, instructions } = (await store.get("crm"))!;
+  assert.deepEqual(
+    { about, instructions },
+    { about: undefined, instructions: "Search and update CRM records.\nAlways query first." },
+  );
 });

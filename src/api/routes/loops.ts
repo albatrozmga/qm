@@ -1,8 +1,9 @@
 import { canAdministerLoop } from "../loop-administration.ts";
+import { personaOwner } from "../../personas/persona-owner.ts";
 import { LOOP_ICON_ERROR, validLoopIcon } from "../../loops/loop-store.ts";
 import { boundLoopCron } from "../../loops/authority.ts";
-import { authoredNow, reauthored } from "../../cron/authority.ts";
-import { personAtKeyboard } from "../artifact-share.ts";
+import { actionApproved } from "../action-approval.ts";
+import { carriesPersonAuthority } from "../artifact-share.ts";
 import type { AdvisoryLock } from "../../persistence/advisory-lock.ts";
 import type { Loop, LoopState, LoopTriageConfig } from "../../loops/types.ts";
 import { scopeId, type ScopeId } from "../../types.ts";
@@ -13,41 +14,36 @@ import type { LoopOutputStore } from "../../loops/output-store.ts";
 import type { ShipGrantStore } from "../../loops/ship-grant-store.ts";
 import type { LoopFireService } from "../../loops/loop-fire.ts";
 import { collectVitals } from "../../loops/governor.ts";
-import { buildShipGrant } from "../../loops/ship-gate.ts";
+import { buildShipGrant, graduationAllowed, SHIP_GRANTS_DISABLED } from "../../loops/ship-gate.ts";
 import { agentSourcePayload, consolidates, sortLedgerItems } from "../../loops/ledger-view.ts";
 import { settleGroup } from "../../loops/triage.ts";
 import type { CronStore } from "../../cron/cron-store.ts";
 import { DEFAULT_CRON_TIMEZONE, userScheduleFromBody, validateUserSchedule } from "../../cron/schedule.ts";
 import type { ScopedConfigStore } from "../../resolution/config-store.ts";
 import { errMessage, reportFailure, swallow } from "../../util/errors.ts";
-import { PERSON_REQUIRED, refuseImpersonated, sendJson } from "../http.ts";
+import { refuseImpersonated, sendJson } from "../http.ts";
 import { isObj, resolveCapabilityDestination } from "./shared.ts";
 import { withActor, type ApiCtx, type Route } from "./route.ts";
 
 export interface LoopServiceDeps {
-  lock?: AdvisoryLock;
+  lock: AdvisoryLock;
   store: LoopStore;
   items: LoopItemLedger;
   outputs: LoopOutputStore;
   grants: ShipGrantStore;
-  fire?: LoopFireService;
-  crons?: CronStore;
+  fire: LoopFireService;
+  crons: CronStore;
   config: ScopedConfigStore;
-}
-
-export function loopDeps(ctx: ApiCtx): LoopServiceDeps | null {
-  return ctx.deps.loops ?? null;
 }
 
 interface ActingPrincipal {
   actorId: string;
   scopeId?: ScopeId;
   capability?: CapabilityClaims;
-  liveHuman: () => Promise<boolean>;
 }
 
 export async function inboxPreviewEnabled(deps: ApiCtx["deps"], principalId: string): Promise<boolean> {
-  return (await deps.featureFlags?.enabled("inbox_loops", scopeId("personal", principalId))) === true;
+  return (await deps.featureFlags.enabled("inbox_loops", scopeId("personal", principalId))) === true;
 }
 
 export function forInboxLoopsPeople(routes: Route<ApiCtx>[]): Route<ApiCtx>[] {
@@ -63,40 +59,33 @@ export function forInboxLoopsPeople(routes: Route<ApiCtx>[]): Route<ApiCtx>[] {
 }
 
 export function actingPrincipal(ctx: ApiCtx): ActingPrincipal | null {
-  if (ctx.capability) {
-    const atKeyboard = ctx.capability.liveActor === true && personAtKeyboard(ctx.capability);
-    return {
-      actorId: ctx.capability.actorId,
-      scopeId: ctx.capability.scopeId as ScopeId,
-      capability: ctx.capability,
-      liveHuman: async () => atKeyboard,
-    };
-  }
-  if (ctx.actor?.p) {
-    const live = !ctx.actor.imp;
-    return { actorId: ctx.actor.p, liveHuman: async () => live };
-  }
+  if (ctx.capability)
+    return { actorId: ctx.capability.actorId, scopeId: ctx.capability.scopeId as ScopeId, capability: ctx.capability };
+  if (ctx.actor?.p) return { actorId: ctx.actor.p };
   const principalId = (ctx.url.searchParams.get("principalId") ?? "").trim();
-  if (principalId) return { actorId: principalId, liveHuman: async () => false };
+  if (principalId) return { actorId: principalId };
   sendJson(ctx.res, 403, { error: "forbidden", message: "loops need an agent capability or a principalId" });
   return null;
 }
 
-export async function requireLiveHuman(ctx: ApiCtx, acting: ActingPrincipal): Promise<boolean> {
-  if (await acting.liveHuman()) return true;
-  if (ctx.actor?.imp) refuseImpersonated(ctx.res);
-  else sendJson(ctx.res, 403, { error: "human_required", message: PERSON_REQUIRED });
+export async function requireSignOff(ctx: ApiCtx, summary: string, personMay = false): Promise<boolean> {
+  if (ctx.actor?.imp) {
+    refuseImpersonated(ctx.res);
+    return false;
+  }
+  if (ctx.capability) return (personMay && carriesPersonAuthority(ctx.capability)) || actionApproved(ctx, { summary });
+  if (ctx.actor?.p) return true;
+  sendJson(ctx.res, 403, {
+    error: "approval_unavailable",
+    message: "This step needs a signed-in person or an agent run.",
+  });
   return false;
 }
 
 export async function loadAdministrable(
   ctx: ApiCtx,
 ): Promise<{ deps: LoopServiceDeps; loop: Loop; acting: ActingPrincipal } | null> {
-  const deps = loopDeps(ctx);
-  if (!deps) {
-    sendJson(ctx.res, 404, { error: "not_found", message: "loops are not wired on this deployment" });
-    return null;
-  }
+  const deps = ctx.deps.loops;
   const acting = actingPrincipal(ctx);
   if (!acting) return null;
   const loop = await deps.store.get(ctx.params.id ?? "");
@@ -139,49 +128,49 @@ function shipActionsFromBody(value: unknown): Loop["shipActions"] | null {
   return out;
 }
 
-type NumericBody<T> = { value?: T; invalidField?: string };
+type ParsedBody<T> = { value?: T; invalid?: string };
 
-function governorFromBody(value: unknown): NumericBody<Loop["governor"]> {
+function positiveIntegers<K extends string>(
+  value: Record<string, unknown>,
+  keys: readonly K[],
+  out: Partial<Record<K, number>>,
+): K | undefined {
+  for (const key of keys) {
+    const raw = value[key];
+    if (raw === undefined) continue;
+    if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1) return key;
+    out[key] = raw;
+  }
+  return undefined;
+}
+
+function governorFromBody(value: unknown): ParsedBody<Loop["governor"]> {
+  const invalid = (field: string) => ({ invalid: `${field} has an invalid operational value` });
   if (value === undefined) return {};
-  if (!isObj(value)) return { invalidField: "governor" };
-  const counts = ["maxConsecutiveFailedFires", "returnRateMinDecisions", "maxQueueDepth"] as const;
+  if (!isObj(value)) return invalid("governor");
   const governor: NonNullable<Loop["governor"]> = {};
-  for (const key of counts) {
-    const raw = value[key];
-    if (raw === undefined) continue;
-    if (typeof raw !== "number" || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < 1)
-      return { invalidField: key };
-    governor[key] = raw;
-  }
-  for (const key of ["maxQueueAgeMs", "staleFireMs"] as const) {
-    const raw = value[key];
-    if (raw === undefined) continue;
-    if (typeof raw !== "number" || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < 1)
-      return { invalidField: key };
-    governor[key] = raw;
-  }
+  const invalidField = positiveIntegers(
+    value,
+    ["maxConsecutiveFailedFires", "returnRateMinDecisions", "maxQueueDepth", "maxQueueAgeMs", "staleFireMs"],
+    governor,
+  );
+  if (invalidField) return invalid(invalidField);
   const maxReturnRate = value.maxReturnRate;
   if (maxReturnRate !== undefined) {
     if (typeof maxReturnRate !== "number" || !Number.isFinite(maxReturnRate) || maxReturnRate <= 0 || maxReturnRate > 1)
-      return { invalidField: "maxReturnRate" };
+      return invalid("maxReturnRate");
     governor.maxReturnRate = maxReturnRate;
   }
   return { value: governor };
 }
 
-function capsFromBody(value: unknown): NumericBody<Loop["caps"]> {
+function capsFromBody(value: unknown): ParsedBody<Loop["caps"]> {
   if (value === undefined) return {};
-  if (!isObj(value)) return { invalidField: "caps" };
-  const numbers = ["maxItemsPerFire", "maxConcurrentItems", "maxOpenOutputs", "maxItemAttempts"] as const;
   const caps: NonNullable<Loop["caps"]> = {};
-  for (const key of numbers) {
-    const raw = value[key];
-    if (raw === undefined) continue;
-    if (typeof raw !== "number" || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < 1)
-      return { invalidField: key };
-    caps[key] = raw;
-  }
-  return { value: caps };
+  const invalidField = !isObj(value)
+    ? "caps"
+    : positiveIntegers(value, ["maxItemsPerFire", "maxConcurrentItems", "maxOpenOutputs", "maxItemAttempts"], caps);
+  return invalidField ? { invalid: `${invalidField} must be a finite positive integer` } : { value: caps };
 }
 
 const TRIAGE_INSTRUCTIONS_MAX = 4000;
@@ -203,8 +192,7 @@ function triageFromBody(value: unknown): LoopTriageConfig | null | undefined {
 }
 
 async function createLoop(ctx: ApiCtx): Promise<void> {
-  const deps = loopDeps(ctx);
-  if (!deps) return sendJson(ctx.res, 404, { error: "not_found", message: "loops are not wired on this deployment" });
+  const deps = ctx.deps.loops;
   const acting = actingPrincipal(ctx);
   if (!acting) return;
   const b = isObj(ctx.body) ? ctx.body : {};
@@ -225,21 +213,15 @@ async function createLoop(ctx: ApiCtx): Promise<void> {
       error: "bad_request",
       message: 'shipActions must be [{action, gate: "auto"|"hold"}]',
     });
-  if (shipActions.some((policy) => policy.gate === "auto") && !(await requireLiveHuman(ctx, acting))) return;
-  const capsResult = capsFromBody(b.caps);
-  if (capsResult.invalidField)
-    return sendJson(ctx.res, 400, {
-      error: "bad_request",
-      message: `${capsResult.invalidField} must be a finite positive integer`,
-    });
-  const caps = capsResult.value;
-  const governorResult = governorFromBody(b.governor);
-  if (governorResult.invalidField)
-    return sendJson(ctx.res, 400, {
-      error: "bad_request",
-      message: `${governorResult.invalidField} has an invalid operational value`,
-    });
-  const governor = governorResult.value;
+  if (
+    shipActions.some((policy) => policy.gate === "auto") &&
+    !(await requireSignOff(ctx, "Create a loop that ships without holding for review"))
+  )
+    return;
+  const { value: caps, invalid: invalidCaps } = capsFromBody(b.caps);
+  const { value: governor, invalid: invalidGovernor } = governorFromBody(b.governor);
+  const invalid = invalidCaps ?? invalidGovernor;
+  if (invalid) return sendJson(ctx.res, 400, { error: "bad_request", message: invalid });
   let schedule;
   if (b.schedule !== undefined) {
     const defaultTimezone =
@@ -264,16 +246,21 @@ async function createLoop(ctx: ApiCtx): Promise<void> {
     const resolved = resolveCapabilityDestination(ctx.capability, b.destinationKey);
     if (!resolved.ok || !resolved.destination)
       return sendJson(ctx.res, 400, { error: "bad_request", message: "destinationKey is not available" });
-    if (!(await requireLiveHuman(ctx, acting))) return;
+    if (!(await requireSignOff(ctx, "Create a loop that posts to a chosen destination", true))) return;
     destination = resolved.destination;
   }
-  const ownerScopeId: ScopeId = scopeId("personal", acting.actorId);
+  const home =
+    typeof b.persona === "string"
+      ? await personaOwner(ctx.app, acting.capability ?? acting, b.persona, false, "loop")
+      : undefined;
+  if (typeof home === "object")
+    return sendJson(ctx.res, home.code === "forbidden" ? 403 : 400, { error: home.code, message: home.message });
+  const ownerScopeId: ScopeId = home ?? scopeId("personal", acting.actorId);
   const input: CreateLoopInput = {
     owner: acting.actorId,
     createdBy: acting.actorId,
     ownerScopeId,
     ...(ctx.capability?.botActor ? { botActor: true } : {}),
-    ...authoredNow(await acting.liveHuman()),
     name: b.name,
     ...(b.icon !== undefined ? { icon: b.icon as string | null } : {}),
     playbook: b.playbook,
@@ -295,7 +282,7 @@ async function createLoop(ctx: ApiCtx): Promise<void> {
   } catch (e) {
     return sendJson(ctx.res, 400, { error: "loop_create_failed", message: errMessage(e) });
   }
-  if (created && schedule && deps.crons) {
+  if (created && schedule) {
     let cronId: string | undefined;
     try {
       const cron = await deps.crons.create({
@@ -307,7 +294,6 @@ async function createLoop(ctx: ApiCtx): Promise<void> {
         title: `Loop: ${loop.name}`,
         action: `fire loop ${loop.id}`,
         loopId: loop.id,
-        ownerConsentedAt: Date.now(),
       });
       cronId = cron.id;
       loop = (await deps.store.update(loop.id, { cronId: cron.id })) ?? loop;
@@ -321,8 +307,7 @@ async function createLoop(ctx: ApiCtx): Promise<void> {
 }
 
 async function listLoops(ctx: ApiCtx): Promise<void> {
-  const deps = loopDeps(ctx);
-  if (!deps) return sendJson(ctx.res, 404, { error: "not_found", message: "loops are not wired on this deployment" });
+  const deps = ctx.deps.loops;
   const acting = actingPrincipal(ctx);
   if (!acting) return;
   const all = await deps.store.list();
@@ -332,7 +317,7 @@ async function listLoops(ctx: ApiCtx): Promise<void> {
 }
 
 async function triageAvailable(ctx: ApiCtx, loop: Loop): Promise<boolean> {
-  return (await ctx.deps.featureFlags?.enabled("loop_triage", scopeId("personal", loop.owner))) === true;
+  return (await ctx.deps.featureFlags.enabled("loop_triage", scopeId("personal", loop.owner))) === true;
 }
 
 async function getLoop(ctx: ApiCtx): Promise<void> {
@@ -352,7 +337,7 @@ async function getLoop(ctx: ApiCtx): Promise<void> {
       ctx.capability
         ? {
             ...item,
-            ...(item.sourcePayload ? { sourcePayload: agentSourcePayload(item.sourcePayload, item.source) } : {}),
+            ...(item.sourcePayload ? { sourcePayload: agentSourcePayload(item.sourcePayload) } : {}),
           }
         : item,
     ),
@@ -394,7 +379,7 @@ async function patchLoop(ctx: ApiCtx): Promise<void> {
       });
     patch.state = b.state as LoopState;
     if (patch.state === "enabled" && (loop.state === "quarantined" || loop.state === "archived")) {
-      if (!(await requireLiveHuman(ctx, acting))) return;
+      if (!(await requireSignOff(ctx, `Re-enable loop "${loop.name}"`))) return;
       if (loop.state === "quarantined") {
         patch.quarantineClearedBy = acting.actorId;
         patch.quarantineClearedAt = Date.now();
@@ -414,14 +399,9 @@ async function patchLoop(ctx: ApiCtx): Promise<void> {
       ? { successChecks: b.successChecks.filter((c): c is string => typeof c === "string") }
       : {}),
   });
-  const governorResult = governorFromBody(b.governor);
-  if (governorResult.invalidField)
-    return sendJson(ctx.res, 400, {
-      error: "bad_request",
-      message: `${governorResult.invalidField} has an invalid operational value`,
-    });
-  const governorPatch = governorResult.value;
-  if (governorPatch !== undefined) patch.governor = governorPatch;
+  const { value: governor, invalid: invalidGovernor } = governorFromBody(b.governor);
+  if (invalidGovernor) return sendJson(ctx.res, 400, { error: "bad_request", message: invalidGovernor });
+  if (governor !== undefined) patch.governor = governor;
   const shipActions = b.shipActions === undefined ? [] : shipActionsFromBody(b.shipActions);
   if (shipActions === null)
     return sendJson(ctx.res, 400, {
@@ -431,19 +411,12 @@ async function patchLoop(ctx: ApiCtx): Promise<void> {
   const existingGates = new Map(loop.shipActions.map((policy) => [policy.action, policy.gate]));
   if (
     shipActions.some((policy) => policy.gate === "auto" && existingGates.get(policy.action) !== "auto") &&
-    !(await requireLiveHuman(ctx, acting))
+    !(await requireSignOff(ctx, `Let loop "${loop.name}" ship without holding for review`))
   )
     return;
   if (b.shipActions !== undefined) patch.shipActions = shipActions;
-  if (patch.playbookEdit || patch.successCondition || patch.successChecks || patch.shipActions)
-    Object.assign(patch, reauthored(await acting.liveHuman(), loop));
-  const capsResult = capsFromBody(b.caps);
-  if (capsResult.invalidField)
-    return sendJson(ctx.res, 400, {
-      error: "bad_request",
-      message: `${capsResult.invalidField} must be a finite positive integer`,
-    });
-  const caps = capsResult.value;
+  const { value: caps, invalid: invalidCaps } = capsFromBody(b.caps);
+  if (invalidCaps) return sendJson(ctx.res, 400, { error: "bad_request", message: invalidCaps });
   if (caps !== undefined) patch.caps = caps;
   const triage = triageFromBody(b.triage);
   if (triage === null)
@@ -458,7 +431,7 @@ async function patchLoop(ctx: ApiCtx): Promise<void> {
         error: "forbidden",
         message: "loop triage is not enabled for this loop's owner",
       });
-    if (!(await requireLiveHuman(ctx, acting))) return;
+    if (!(await requireSignOff(ctx, `Change triage for loop "${loop.name}"`, true))) return;
     patch.triage = triage;
   }
   if (b.destinationKey !== undefined) {
@@ -466,7 +439,7 @@ async function patchLoop(ctx: ApiCtx): Promise<void> {
       return sendJson(ctx.res, 400, { error: "bad_request", message: "destinationKey must be a string or null" });
     if (!ctx.capability)
       return sendJson(ctx.res, 400, { error: "bad_request", message: "destinationKey requires an agent capability" });
-    if (!(await requireLiveHuman(ctx, acting))) return;
+    if (!(await requireSignOff(ctx, `Change where loop "${loop.name}" posts`, true))) return;
     if (b.destinationKey === null) {
       patch.destination = null;
     } else {
@@ -489,7 +462,7 @@ async function patchLoop(ctx: ApiCtx): Promise<void> {
 }
 
 export async function syncLoopSchedule(deps: LoopServiceDeps, loop: Loop, state: LoopState): Promise<void> {
-  if (!loop.cronId || !deps.crons) return;
+  if (!loop.cronId) return;
   try {
     await deps.crons.setEnabled(loop.cronId, state === "enabled");
   } catch (e) {
@@ -504,8 +477,7 @@ async function deleteLoop(ctx: ApiCtx): Promise<void> {
   const loaded = await loadAdministrable(ctx);
   if (!loaded) return;
   const { deps, loop } = loaded;
-  if (loop.cronId && deps.crons)
-    await deps.crons.delete(loop.cronId).catch((e: unknown) => swallow("loop cron delete", e));
+  if (loop.cronId && deps.crons) await deps.crons.delete(loop.cronId);
   await deps.grants.deleteByLoop(loop.id);
   await deps.items.deleteByLoop(loop.id);
   await deps.outputs.deleteByLoop(loop.id);
@@ -516,9 +488,9 @@ async function deleteLoop(ctx: ApiCtx): Promise<void> {
 async function previewLoopTriage(ctx: ApiCtx): Promise<void> {
   const loaded = await loadAdministrable(ctx);
   if (!loaded) return;
-  const { deps, loop, acting } = loaded;
+  const { deps, loop } = loaded;
   if (!(await requireLoopAuthority(ctx, deps, loop))) return;
-  if (!deps.fire || !(await triageAvailable(ctx, loop)))
+  if (!(await triageAvailable(ctx, loop)))
     return sendJson(ctx.res, 404, { error: "not_found", message: "loop triage is not available" });
   const triage = triageFromBody(isObj(ctx.body) ? ctx.body.triage : undefined);
   if (!triage)
@@ -526,7 +498,7 @@ async function previewLoopTriage(ctx: ApiCtx): Promise<void> {
       error: "bad_request",
       message: `triage must be {prioritize?, consolidate?: {enabled: boolean, instructions?: string up to ${TRIAGE_INSTRUCTIONS_MAX} chars}}`,
     });
-  if (!(await requireLiveHuman(ctx, acting))) return;
+  if (!(await requireSignOff(ctx, `Preview triage for loop "${loop.name}"`, true))) return;
   try {
     const items = await deps.fire.previewTriage(loop, { ...loop.triage, ...triage });
     return sendJson(ctx.res, 200, { items });
@@ -540,7 +512,6 @@ async function fireLoopNow(ctx: ApiCtx): Promise<void> {
   if (!loaded) return;
   const { deps, loop } = loaded;
   if (!(await requireLoopAuthority(ctx, deps, loop))) return;
-  if (!deps.fire) return sendJson(ctx.res, 404, { error: "not_found", message: "loop firing is not wired" });
   const fireKey = `loop:${loop.id}:manual:${Date.now()}`;
   void deps.fire
     .fire(loop.id, fireKey)
@@ -552,20 +523,19 @@ async function fireLoopNow(ctx: ApiCtx): Promise<void> {
   return sendJson(ctx.res, 200, { ok: true, fireKey });
 }
 
-async function decideOutput(ctx: ApiCtx): Promise<void> {
-  const lock = loopDeps(ctx)?.lock;
-  if (lock && !ctx.capability)
-    return lock.withLock(`loop-lifecycle:${ctx.params.id ?? ""}`, () => decideOutputLocked(ctx));
-  return decideOutputLocked(ctx);
+export function underLoopLifecycleLock(handler: (ctx: ApiCtx) => Promise<void>): (ctx: ApiCtx) => Promise<void> {
+  return (ctx) =>
+    ctx.capability
+      ? handler(ctx)
+      : ctx.deps.loops.lock.withLock(`loop-lifecycle:${ctx.params.id ?? ""}`, () => handler(ctx));
 }
 
-async function decideOutputLocked(ctx: ApiCtx): Promise<void> {
+async function decideOutput(ctx: ApiCtx): Promise<void> {
   const loaded = await loadAdministrable(ctx);
   if (!loaded) return;
   const { deps, loop, acting } = loaded;
   if (!(await requireLoopAuthority(ctx, deps, loop))) return;
-  if (!(await requireLiveHuman(ctx, acting))) return;
-  if (!deps.fire) return sendJson(ctx.res, 404, { error: "not_found", message: "loop firing is not wired" });
+  if (!(await requireSignOff(ctx, `Decide a held output of loop "${loop.name}"`))) return;
   const b = isObj(ctx.body) ? ctx.body : {};
   const outputId = ctx.params.outputId ?? "";
   const note = typeof b.note === "string" && b.note.trim() ? b.note.trim() : undefined;
@@ -603,28 +573,26 @@ async function graduateShipAction(ctx: ApiCtx): Promise<void> {
   if (!loaded) return;
   const { deps, loop, acting } = loaded;
   if (!(await requireLoopAuthority(ctx, deps, loop))) return;
-  if (!(await requireLiveHuman(ctx, acting))) return;
+  if (!(await requireSignOff(ctx, `Let loop "${loop.name}" ship an action without review from now on`))) return;
   const b = isObj(ctx.body) ? ctx.body : {};
   if (typeof b.shipAction !== "string" || !b.shipAction.trim())
     return sendJson(ctx.res, 400, { error: "bad_request", message: "shipAction required" });
   if (!loop.shipActions.some((policy) => policy.action === b.shipAction))
     return sendJson(ctx.res, 400, { error: "bad_request", message: "shipAction is not declared by this loop" });
-  try {
-    const modes = await deps.config.getApprovalGrantModesDurable(loop.ownerScopeId);
-    const grant = await deps.grants.put(
-      buildShipGrant({
-        loopId: loop.id,
-        shipAction: b.shipAction.trim(),
-        actorId: acting.actorId,
-        policyVersion: loop.policyVersion ?? 1,
-        modes,
-        ...(typeof b.label === "string" && b.label.trim() ? { label: b.label.trim() } : {}),
-      }),
-    );
-    return sendJson(ctx.res, 200, { grant });
-  } catch (e) {
-    return sendJson(ctx.res, 403, { error: "grant_refused", message: errMessage(e) });
-  }
+  const modes = await deps.config.getApprovalGrantModesDurable(loop.ownerScopeId);
+  if (!graduationAllowed(modes))
+    return sendJson(ctx.res, 403, { error: "grant_refused", message: SHIP_GRANTS_DISABLED });
+  const grant = await deps.grants.put(
+    buildShipGrant({
+      loopId: loop.id,
+      shipAction: b.shipAction.trim(),
+      actorId: acting.actorId,
+      policyVersion: loop.policyVersion ?? 1,
+      modes,
+      ...(typeof b.label === "string" && b.label.trim() ? { label: b.label.trim() } : {}),
+    }),
+  );
+  return sendJson(ctx.res, 200, { grant });
 }
 
 async function setAutopilot(ctx: ApiCtx): Promise<void> {
@@ -636,40 +604,37 @@ async function setAutopilot(ctx: ApiCtx): Promise<void> {
   if (typeof b.enabled !== "boolean")
     return sendJson(ctx.res, 400, { error: "bad_request", message: "enabled must be a boolean" });
   if (b.enabled) {
-    if (!(await requireLiveHuman(ctx, acting))) return;
+    if (!(await requireSignOff(ctx, `Turn on autopilot for loop "${loop.name}"`))) return;
     if (loop.state === "quarantined" || loop.state === "archived")
       return sendJson(ctx.res, 409, {
         error: "conflict",
         message: `cannot enable autopilot while loop is ${loop.state}`,
       });
-    try {
-      const modes = await deps.config.getApprovalGrantModesDurable(loop.ownerScopeId);
-      const gatesChange = loop.shipActions.some((policy) => policy.gate !== "auto");
-      const policyVersion = (loop.policyVersion ?? 1) + (gatesChange ? 1 : 0);
-      const desiredGrants = loop.shipActions.map((policy) =>
-        buildShipGrant({
-          loopId: loop.id,
-          shipAction: policy.action,
-          actorId: acting.actorId,
-          policyVersion,
-          modes,
-        }),
-      );
-
-      const existing = await deps.grants.byLoop(loop.id);
-      for (const grant of desiredGrants) {
-        if (!existing.some((candidate) => candidate.id === grant.id && candidate.revokedAt === undefined))
-          await deps.grants.put(grant);
-      }
-      const updated = !gatesChange
-        ? loop
-        : ((await deps.store.update(loop.id, {
-            shipActions: loop.shipActions.map((policy) => ({ ...policy, gate: "auto" })),
-          })) ?? loop);
-      return sendJson(ctx.res, 200, { loop: updated, grants: await deps.grants.byLoop(loop.id) });
-    } catch (e) {
-      return sendJson(ctx.res, 403, { error: "grant_refused", message: errMessage(e) });
+    const modes = await deps.config.getApprovalGrantModesDurable(loop.ownerScopeId);
+    if (!graduationAllowed(modes))
+      return sendJson(ctx.res, 403, { error: "grant_refused", message: SHIP_GRANTS_DISABLED });
+    const gatesChange = loop.shipActions.some((policy) => policy.gate !== "auto");
+    const policyVersion = (loop.policyVersion ?? 1) + (gatesChange ? 1 : 0);
+    const desiredGrants = loop.shipActions.map((policy) =>
+      buildShipGrant({
+        loopId: loop.id,
+        shipAction: policy.action,
+        actorId: acting.actorId,
+        policyVersion,
+        modes,
+      }),
+    );
+    const existing = await deps.grants.byLoop(loop.id);
+    for (const grant of desiredGrants) {
+      if (!existing.some((candidate) => candidate.id === grant.id && candidate.revokedAt === undefined))
+        await deps.grants.put(grant);
     }
+    const updated = !gatesChange
+      ? loop
+      : ((await deps.store.update(loop.id, {
+          shipActions: loop.shipActions.map((policy) => ({ ...policy, gate: "auto" })),
+        })) ?? loop);
+    return sendJson(ctx.res, 200, { loop: updated, grants: await deps.grants.byLoop(loop.id) });
   }
   const updated = loop.shipActions.every((policy) => policy.gate === "hold")
     ? loop
@@ -687,7 +652,7 @@ async function revokeShipGrant(ctx: ApiCtx): Promise<void> {
   const loaded = await loadAdministrable(ctx);
   if (!loaded) return;
   const { deps, loop, acting } = loaded;
-  if (!(await requireLiveHuman(ctx, acting))) return;
+  if (!(await requireSignOff(ctx, `Revoke a ship grant on loop "${loop.name}"`, true))) return;
   const grantId = ctx.params.grantId ?? "";
   const grant = await deps.grants.get(grantId);
   if (!grant || grant.loopId !== loop.id)
@@ -705,7 +670,12 @@ export const loopRoutes: ReadonlyArray<Route<ApiCtx>> = withActor("query.princip
     { method: "PATCH", path: "/v1/loops/:id", auth: "either", handle: patchLoop },
     { method: "DELETE", path: "/v1/loops/:id", auth: "either", handle: deleteLoop },
     { method: "POST", path: "/v1/loops/:id/fire", auth: "either", handle: fireLoopNow },
-    { method: "POST", path: "/v1/loops/:id/outputs/:outputId/decide", auth: "either", handle: decideOutput },
+    {
+      method: "POST",
+      path: "/v1/loops/:id/outputs/:outputId/decide",
+      auth: "either",
+      handle: underLoopLifecycleLock(decideOutput),
+    },
     { method: "POST", path: "/v1/loops/:id/grants", auth: "either", handle: graduateShipAction },
     { method: "POST", path: "/v1/loops/:id/autopilot", auth: "either", handle: setAutopilot },
   ]),

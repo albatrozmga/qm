@@ -1,6 +1,6 @@
 import { createSelfApiCall, type SelfApiResponse } from "./self-api.ts";
 import { Type, type TSchema } from "typebox";
-import { Check } from "typebox/value";
+import { Errors } from "typebox/value";
 import { isObj } from "../util/objects.ts";
 import { compactItem, type Item } from "../sessions/items.ts";
 
@@ -84,6 +84,10 @@ export const adminOperations = {
     "/sessions/:id/llm",
     scopedId,
   ),
+  session_persona: operation("Set or clear a session's persona (null clears).", "PUT", "/sessions/:id/persona", {
+    ...scopedId,
+    value: Type.Object({ personaId: Type.Union([string, Type.Null()]) }, { additionalProperties: false }),
+  }),
   files: operation("List stored files, optionally matching q.", "GET", "/files", { ...scope, q: optionalString }),
   file: operation("Read a stored text file.", "GET", "/files/read", scopedId),
   upload_file: operation("Register a staged blob as a scope file.", "POST", "/files/upload", {
@@ -103,12 +107,18 @@ export const adminOperations = {
     ...scopedId,
     value: object,
   }),
-  audit: operation("Read audit events.", "GET", "/audit", {
-    ...scope,
-    auditAction: optionalString,
-    resource: optionalString,
-    limit,
-  }),
+  audit: operation(
+    "Read audit events. For resource searches, pass nextCursor as cursor even after an empty page.",
+    "GET",
+    "/audit",
+    {
+      ...scope,
+      auditAction: optionalString,
+      resource: optionalString,
+      cursor: optionalString,
+      limit,
+    },
+  ),
   errors: operation("Read errors.", "GET", "/errors", {
     ...scope,
     sessionId: optionalString,
@@ -128,17 +138,12 @@ export const adminOperations = {
   keychain: operation("Read keychain metadata (never secrets).", "GET", "/keychain", {
     principal: optionalString,
   }),
-  invite_external: operation(
-    "Invite an external member for a stated expiry (admin invitations are portal-only).",
-    "POST",
-    "/external-users",
-    {
-      value: Type.Object(
-        { email: string, expiresAt: Type.Union([string, Type.Number()]) },
-        { additionalProperties: false },
-      ),
-    },
-  ),
+  invite_external: operation("Invite an external member for a stated expiry.", "POST", "/external-users", {
+    value: Type.Object(
+      { email: string, expiresAt: Type.Union([string, Type.Number()]) },
+      { additionalProperties: false },
+    ),
+  }),
   revoke_external: operation("Revoke an external member (id = email).", "DELETE", "/external-users/:id", {
     id: string,
   }),
@@ -287,7 +292,9 @@ export function createAdminCall(baseUrl: string, capability: string): AdminCall 
     const op = Object.hasOwn(adminOperations, String(action))
       ? adminOperations[action as keyof typeof adminOperations]
       : undefined;
-    if (!op || !Check(op.parameters, params)) throw new Error("Invalid admin action or arguments");
+    if (!op) throw new Error("Invalid admin action");
+    const [invalid] = Errors(op.parameters, params);
+    if (invalid) throw new Error(`Invalid admin arguments: ${invalid.instancePath || "/"} ${invalid.message}`);
     if (action === "configure" && (params.resource === "service-credentials" || params.resource === "connectors"))
       throw new Error("Secret-bearing configuration uses the existing admin self-API, not native tool arguments");
     if (action === "session" && params.limit === undefined) params.limit = 50;

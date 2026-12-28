@@ -9,6 +9,8 @@ import {
   BotComputerRefusedError,
   botMayUseComputers,
   defaultComputer,
+  INTERNAL_ONLY_REFUSAL,
+  refusesSender,
   SandboxAccessError,
   type SandboxResource,
 } from "../../sandbox/sandbox-resources.ts";
@@ -136,12 +138,6 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
   if (files.length) {
     const { sandbox, blobTransfer } = deps;
     const needsSandbox = files.some((f) => typeof f === "string");
-    if (!blobTransfer || (needsSandbox && !sandbox) || (requestedSandboxId && !deps.sandboxResources)) {
-      return sendJson(res, 501, {
-        error: "not_configured",
-        message: "file attachments aren't available on this server — the sandbox/blob store isn't wired",
-      });
-    }
     const pre = await app.resolveReachTarget(
       {
         ...(typeof b.recipient === "string" ? { recipient: b.recipient } : {}),
@@ -166,10 +162,10 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
           store: deps.files,
           ownerScopeId: scopeId("personal", capability.actorId),
           createdBy: capability.actorId,
-          createdInScope: capability.scopeId,
+          createdInScope: pre.ok ? pre.destination.audienceScopeId : capability.scopeId,
           seed: `reach:${randomUUID()}`,
           onError: (e) =>
-            deps.errors?.record(
+            deps.errors.record(
               tenantOf(ctx),
               {
                 category: "file_store",
@@ -198,6 +194,7 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
           (scope) => scope === capability.scopeId || scope === envScope,
           botMayUse,
         );
+        if (refusesSender(resource, capability.actAsActor)) throw new SandboxAccessError(INTERNAL_ONLY_REFUSAL);
       } catch (e) {
         if (!(e instanceof SandboxAccessError)) throw e;
         return sendJson(res, 403, {
@@ -224,9 +221,14 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
           })
         : sandbox!.provision(envScope));
     try {
-      const r = await collectNamedOutbound(sandbox, handle, files, blobTransfer, register, [], (id) =>
-        app.openFileForViewer(tenantOf(ctx), id, capability.actorId, isOwnScopeBotWork(capability)),
+      const openStored = app.fileOpenerForViewer(
+        tenantOf(ctx),
+        capability.actorId,
+        isOwnScopeBotWork(capability),
+        capability,
+        files.flatMap((file) => (typeof file === "string" ? [] : [file.file_id])),
       );
+      const r = await collectNamedOutbound(sandbox, handle, files, blobTransfer, register, [], openStored);
       const bad = [
         ...r.missing.map((p) => `${p} (not found)`),
         ...r.empty.map((p) => `${p} (empty)`),
@@ -248,8 +250,10 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
     }
   }
   const result = await app.reachNow({
+    tenant: tenantOf(ctx),
     senderId: capability.actorId,
     senderScope: capability.scopeId,
+    ...(capability.sessionId ? { sessionId: capability.sessionId } : {}),
     ...(text !== undefined ? { text } : {}),
     ...(edit ? { edit } : {}),
     ...(threadTs !== undefined ? { threadTs } : {}),

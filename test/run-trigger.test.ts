@@ -2,7 +2,7 @@ import type { TurnOrigin } from "../src/types.ts";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { runTrigger, type TriggerDeps } from "../src/triggers/run-trigger.ts";
-import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
+import { createMemoryDeliveryStore } from "../src/delivery/delivery-store.ts";
 import { createIdempotencyStore } from "../src/idempotency/idempotency-store.ts";
 import { createIdentityService } from "../src/identity/identity-service.ts";
 import { scopeId, type Destination, type TurnRequest, type TurnResult } from "../src/types.ts";
@@ -34,7 +34,7 @@ function directory(member: boolean) {
 
 function deps(run: (req: TurnRequest) => Promise<TurnResult>, dir?: ReturnType<typeof directory>): TriggerDeps {
   return {
-    deliveries: createDeliveryStore(),
+    deliveries: createMemoryDeliveryStore(),
     idempotency: createIdempotencyStore(testMap()),
     identity: createIdentityService(testMap(), { externalMembers: testMap() }),
     run,
@@ -82,6 +82,7 @@ describe("runTrigger: a monitor fire runs first-class live and delivers its own 
       destination: toChannel,
     });
     assert.equal(req?.surfaceTools, undefined, "a non-visible destination does not get the surface tools");
+    assert.equal(automationOrigin(req)?.destination, undefined, "and work it delegates has nowhere to post");
     assert.match(out.note ?? "", /no longer visible/);
     assert.equal((await d.deliveries.pending("slack")).length, 0, "and nothing is delivered");
   });
@@ -207,29 +208,6 @@ describe("runTrigger: a monitor fire runs first-class live and delivers its own 
 });
 
 describe("runTrigger: an autonomous cron does NOT go live (it may be conditionally silent by design)", () => {
-  it("only a caller that declares an owner fire produces one, and only for a person", async () => {
-    const requests: TurnRequest[] = [];
-    const d = deps(async (request) => {
-      requests.push(request);
-      return { status: "ok" };
-    });
-    const base = { owner: "U1", ownerScopeId: scopeId("personal", "U1"), input: "scan", surface: "cron" };
-    await runTrigger(d, { ...base, fireKey: "cron:unmarked" });
-    await runTrigger(d, { ...base, ownerFire: true, fireKey: "cron:marked" });
-    await runTrigger(d, {
-      ...base,
-      owner: "system:channel:C1",
-      ownerScopeId: scopeId("channel", "C1"),
-      ownerFire: true,
-      fireKey: "cron:conversation",
-    });
-    assert.deepEqual(
-      requests.map((r) => r.origin?.kind === "automation" && r.origin.ownerFire === true),
-      [false, true, false],
-      "a cron the conversation owns runs as the scope, which is nobody's authority",
-    );
-  });
-
   it("a failed fire's error notice carries friendly copy while the fire history keeps the raw reason", async () => {
     const d = deps(async () => ({ status: "failed", reason: "TypeError: fetch failed at sandbox.ts:42" }));
     const out = await runTrigger(d, {
@@ -308,5 +286,26 @@ describe("runTrigger: a turn abandoned while still queued leaves the fire retrya
     );
     assert.equal(await d.idempotency.committed("cron:c8:manual:1"), false);
     assert.deepEqual(await d.deliveries.pending("slack"), []);
+  });
+
+  it("marks an active claim inFlight and omits it once committed", async () => {
+    const [entered, release] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const d = deps(
+      async () => (entered.resolve(), await release.promise, { status: "ok", reply: "ok", sessionId: "s1" }),
+    );
+    const spec = {
+      owner: "U1",
+      ownerScopeId: scopeId("channel", "C1"),
+      input: "go",
+      fireKey: "cron:c9:1",
+      surface: "cron",
+      threadRef: "cron:c9:1",
+    };
+    const first = runTrigger(d, spec);
+    await entered.promise;
+    const mid = await runTrigger(d, spec);
+    release.resolve();
+    const after = (await first, await runTrigger(d, spec));
+    assert.deepEqual([mid.ran, mid.inFlight, after.ran, after.inFlight], [false, true, false, undefined]);
   });
 });

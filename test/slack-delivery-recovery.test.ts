@@ -29,6 +29,8 @@ function agent(opts: { thread?: Array<Record<string, unknown>>; errors?: Record<
     },
   };
   const acknowledgements: string[] = [];
+  const released: Array<{ at: string[]; before: string[] }> = [];
+  const posted: unknown[][] = [];
   const checkpoints: Array<[string, string]> = [];
   const core = {
     reportRunEditRef: async (runId: string, editRef: string) => {
@@ -43,10 +45,19 @@ function agent(opts: { thread?: Array<Record<string, unknown>>; errors?: Record<
     flow: { inFlightRuns: new Set<string>() } as never,
     threads: { mark: () => {} } as never,
     clientForIdentity: () => client,
+    card: (...thread) => ({
+      posted: async (...message) => void posted.push([...thread, ...message]),
+      release: async (ts) => {
+        released.push({ at: [...thread, ts], before: calls.map((call) => call.method) });
+        return undefined;
+      },
+    }),
   });
   return {
     calls,
     acknowledgements,
+    released,
+    posted,
     checkpoints,
     methods: () => calls.map((c) => c.method),
     deliver: async (row: {
@@ -54,13 +65,17 @@ function agent(opts: { thread?: Array<Record<string, unknown>>; errors?: Record<
       idempotencyKey?: string;
       text?: string;
       ageMs?: number;
+      firstClaim?: boolean;
+      run?: string;
     }) => {
       await deliverer.deliver(client, {
         id: "D1",
+        firstClaim: row.firstClaim,
         idempotencyKey: row.idempotencyKey ?? "post:k1",
         text: row.text ?? "",
         destination: { type: "slack", target: "C1:100.200", ...row.destination },
         createdAt: Date.now() - (row.ageMs ?? 0),
+        ...(row.run ? { provenance: { sourceRunId: row.run } } : {}),
       } as never);
     },
   };
@@ -113,6 +128,17 @@ test("a recovered empty run reply deletes the orphaned placeholder it finds by m
   assert.equal(h.calls[1]!.args.ts, "100.300");
 });
 
+test("queued replies leave progress intact and check for a previous post only on retry", async () => {
+  const row = { destination: { outboxOnly: true, editRef: "100.300" }, idempotencyKey: "run:r1", text: "Done" };
+  const fresh = agent({});
+  await fresh.deliver({ ...row, firstClaim: true });
+  assert.deepEqual(fresh.methods(), ["chat.postMessage"]);
+  const retry = agent({ thread: [{ ts: "900.100", metadata: fresh.calls[0]!.args.metadata }] });
+  await retry.deliver({ ...row, firstClaim: false });
+  assert.deepEqual(retry.methods(), ["conversations.replies"]);
+  assert.deepEqual(retry.acknowledgements, ["D1"]);
+});
+
 test("a recorded editRef skips the placeholder probe", async () => {
   const h = agent({});
   await h.deliver({
@@ -122,6 +148,15 @@ test("a recorded editRef skips the placeholder probe", async () => {
     ageMs: RECOVERED_AGE_MS,
   });
   assert.deepEqual(h.methods(), ["chat.update"]);
+  assert.deepEqual(h.released, [{ at: ["C1", "100.200", "100.300"], before: [] }]);
+});
+
+test("a threaded post from a run is offered to the status card", async () => {
+  const h = agent({});
+  await h.deliver({ destination: {}, idempotencyKey: "cron:k1", text: "On it." });
+  assert.deepEqual(h.posted, []);
+  await h.deliver({ destination: {}, idempotencyKey: "post:k2", text: "On it.", run: "r1" });
+  assert.deepEqual(h.posted, [["C1", "100.200", { text: "On it." }, "900.100", "r1"]]);
 });
 
 for (const [label, destination, method, error] of [
@@ -131,39 +166,23 @@ for (const [label, destination, method, error] of [
   ["unpin", { pin: { messageTs: "100.200", remove: true } }, "pins.remove", "not_pinned"],
   ["delete", { delete: { messageTs: "100.500" } }, "chat.delete", "message_not_found"],
 ] as const) {
-  test(`a recovered ${label} row acts without probing and acks when Slack answers ${error}`, async () => {
-    const errors: string[] = [];
-    const original = console.error;
-    console.error = (...args: unknown[]) => {
-      errors.push(args.join(" "));
-    };
-    try {
-      const h = agent({ errors: { [method]: error } });
-      await h.deliver({ destination, ageMs: RECOVERED_AGE_MS });
-      assert.deepEqual(h.methods(), [method]);
-      assert.deepEqual(h.acknowledgements, ["D1"]);
-      assert.deepEqual(errors, []);
-    } finally {
-      console.error = original;
-    }
+  test(`a recovered ${label} row acts without probing and acks when Slack answers ${error}`, async (t) => {
+    const logged = t.mock.method(console, "error", () => {});
+    const h = agent({ errors: { [method]: error } });
+    await h.deliver({ destination, ageMs: RECOVERED_AGE_MS });
+    assert.deepEqual(h.methods(), [method]);
+    assert.deepEqual(h.acknowledgements, ["D1"]);
+    assert.equal(logged.mock.callCount(), 0);
   });
 }
 
-test("a delete refused for a reason other than a missing message still acks but is logged", async () => {
-  const errors: string[] = [];
-  const original = console.error;
-  console.error = (...args: unknown[]) => {
-    errors.push(args.join(" "));
-  };
-  try {
-    const h = agent({ errors: { "chat.delete": "cant_delete_message" } });
-    await h.deliver({ destination: { delete: { messageTs: "100.500" } }, ageMs: RECOVERED_AGE_MS });
-    assert.deepEqual(h.acknowledgements, ["D1"]);
-    assert.equal(errors.length, 1);
-    assert.match(errors[0]!, /cant_delete_message/);
-  } finally {
-    console.error = original;
-  }
+test("a delete refused for a reason other than a missing message still acks but is logged", async (t) => {
+  const logged = t.mock.method(console, "error", () => {});
+  const h = agent({ errors: { "chat.delete": "cant_delete_message" } });
+  await h.deliver({ destination: { delete: { messageTs: "100.500" } }, ageMs: RECOVERED_AGE_MS });
+  assert.deepEqual(h.acknowledgements, ["D1"]);
+  assert.equal(logged.mock.callCount(), 1);
+  assert.match(logged.mock.calls[0]!.arguments.join(" "), /cant_delete_message/);
 });
 
 test("fresh and recovered reaction, pin and delete rows act directly", async () => {

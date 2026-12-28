@@ -21,6 +21,7 @@ export interface FakeDocker {
   imageId: string;
   imageFingerprint: string;
   labelInspectFails: boolean;
+  coreForwarding: boolean;
 }
 
 export function installFakeDocker(daemonPort: number): FakeDocker {
@@ -39,6 +40,7 @@ export function installFakeDocker(daemonPort: number): FakeDocker {
     imageId: "sha256:image-v1",
     imageFingerprint: "",
     labelInspectFails: false,
+    coreForwarding: false,
     dockerExec: async (args) => exec(args),
   };
 
@@ -71,6 +73,8 @@ export function installFakeDocker(daemonPort: number): FakeDocker {
     const [cmd, ...rest] = args;
     if (self.daemonDown) return fail("Cannot connect to the Docker daemon");
     switch (cmd) {
+      case "exec":
+        return ok(self.coreForwarding ? "1" : "0");
       case "version":
         return ok("Docker version fake");
       case "image": {
@@ -83,7 +87,13 @@ export function installFakeDocker(daemonPort: number): FakeDocker {
         const name = rest[rest.length - 1]!;
         const c = containers.get(name);
         if (!c) return fail(`Error: No such object: ${name}`);
-        return ok(`${c.running} ${c.imageId}`);
+        if (rest.some((arg) => arg.includes("NetworkSettings.Ports")))
+          return ok(
+            JSON.stringify(c.running ? { "8080/tcp": [{ HostIp: "127.0.0.1", HostPort: `${daemonPort}` }] } : {}),
+          );
+        return ok(
+          JSON.stringify([c.running, c.imageId, c.args.includes("--cap-drop=CAP_NET_RAW") ? ["CAP_NET_RAW"] : []]),
+        );
       }
       case "ps": {
         const name = rest.find((a) => a.startsWith("name="))!.slice("name=".length);
@@ -151,11 +161,6 @@ export function installFakeDocker(daemonPort: number): FakeDocker {
         const name = rest[rest.length - 1]!;
         containers.delete(name);
         return ok(name);
-      }
-      case "port": {
-        const c = containers.get(rest[0]!);
-        if (!c || !c.running) return fail("Error: No such container or not running");
-        return ok(`127.0.0.1:${daemonPort}`);
       }
       default:
         return fail(`fake docker: unsupported command ${cmd}`);

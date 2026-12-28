@@ -1,3 +1,4 @@
+import { channelPair, storeChannels, storeMembers, testChannel, testMember } from "./support/directory-fixtures.ts";
 import "./support/auto-fake-sprites.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -81,14 +82,39 @@ test("large channel turns apply the compression rollout setting to every sandbox
       assert.ok(token);
       const payload = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString("utf8"));
       assert.equal(payload.encoding, capabilityTokenCompression ? "deflate-raw" : undefined);
-      if (capabilityTokenCompression) assert.ok(token.length < 8 * 1024);
+      assert.ok(token.length < (capabilityTokenCompression ? 8 : 16) * 1024);
       const verified = await verifyCapabilityToken(token, TEST_CAPABILITY_SECRET);
-      assert.equal(verified?.members?.length, 120);
+      assert.equal(verified?.members?.length, capabilityTokenCompression ? 120 : undefined);
     }
   }
 });
 
-test("live bot attestation reaches control, OAuth, and egress capabilities", async () => {
+test("a channel whose roster passes the claims limit still runs, and its tokens carry no roster", async () => {
+  const { app, sandbox } = buildApp(signedConfig({ capabilityTokenCompression: true }));
+  const captured = captureProvision(sandbox);
+  const members = Array.from({ length: 300 }, (_, i) => ({ externalId: `U${i + 1}-${"x".repeat(1800)}` }));
+  members[0] = { externalId: "U1" };
+  const result = await app.turn(
+    channel("!run echo huge", {
+      conversation: {
+        kind: "channel",
+        threadRef: "ch:C1:huge",
+        channelRef: "C1",
+        audience: members,
+        publishMembers: members,
+      },
+    }),
+  );
+  assert.equal(result.status, "ok");
+  const api = captured.opts?.env?.AGENT_API_TOKEN;
+  assert.ok(api && api.length < 8 * 1024);
+  for (const token of [api, captured.opts?.env?.AGENT_OAUTH_CONSENT_TOKEN, captured.opts?.egressToken]) {
+    const claims = await verifyCapabilityToken(token!, TEST_CAPABILITY_SECRET);
+    assert.equal(claims?.members ?? claims?.keychainMembers, undefined);
+  }
+});
+
+test("bot attestation reaches control, OAuth, and egress capabilities without a person's authority", async () => {
   const config = signedConfig();
   const { app, sandbox } = buildApp(config);
   const captured = captureProvision(sandbox);
@@ -116,7 +142,7 @@ test("live bot attestation reaches control, OAuth, and egress capabilities", asy
     ]) {
       const claims = await verifyCapabilityToken(token!, TEST_CAPABILITY_SECRET);
       assert.equal(claims?.botActor, true);
-      assert.equal(claims?.liveActor, true);
+      assert.equal(claims?.personAuthority, undefined);
       assert.deepEqual(claims?.members, [{ id: actor.externalId, type: "internal" }]);
       assert.equal(claims?.memory?.orgWrite, undefined);
     }
@@ -233,7 +259,7 @@ test("Composio backend access is announced without delivering the project key", 
   assert.match(brokerDelivery, /Composio is configured in the backend/);
   assert.doesNotMatch(brokerDelivery, /`composio`|Shared org credentials available to you/);
   serviceCreds.listServiceCredentials = listServiceCredentials;
-  await acl.revoke(tenant, org, encodeRef(serviceCredRef("composio")), org, "admin@default-org");
+  await acl.revoke(tenant, org, encodeRef(serviceCredRef("composio")), org);
   assert.doesNotMatch(await prompt("revoked"), /COMPOSIO_API_KEY/);
   await grantCred(acl, org, "composio");
   await serviceCreds.setServiceCredential(org, {
@@ -449,24 +475,22 @@ test("a channel cron receives env credentials only when the directory proves an 
     return realProvision(owner, opts);
   };
   const directory = createPostgresDirectoryStore(testDatabaseUrl());
-  await directory.replace([
-    { principalId: "U1", displayName: "One", type: "internal" },
-    { principalId: "U2", displayName: "Two", type: "internal" },
-  ]);
-  await directory.replaceChannels(
+  await storeMembers(directory, [testMember("U1", "One"), testMember("U2", "Two")]);
+  await storeChannels(
+    directory,
     [
-      { channelId: "C-internal", name: "internal" },
-      { channelId: "C-unsynced", name: "unsynced" },
+      testChannel("C-internal", "internal"),
+      testChannel("C-unsynced", "unsynced"),
       { channelId: "C-shared", name: "shared", isExternal: true },
-      { channelId: "C-guest", name: "guest" },
+      testChannel("C-guest", "guest"),
     ],
     [
-      { channelId: "C-internal", principalId: "U1" },
-      { channelId: "C-internal", principalId: "U2" },
-      { channelId: "C-shared", principalId: "U1" },
-      { channelId: "C-shared", principalId: "U2" },
-      { channelId: "C-guest", principalId: "U1" },
-      { channelId: "C-guest", principalId: "visitor" },
+      channelPair("C-internal", "U1"),
+      channelPair("C-internal", "U2"),
+      channelPair("C-shared", "U1"),
+      channelPair("C-shared", "U2"),
+      channelPair("C-guest", "U1"),
+      channelPair("C-guest", "visitor"),
     ],
     undefined,
     ["C-internal", "C-shared", "C-guest"],
@@ -684,4 +708,16 @@ test("the egress claim keeps the control-plane host reachable under an allowlist
 
   const withoutControlPlane = egressClaimAllowingControlPlane({ allowedHosts: [] }, "", true)!;
   assert.deepEqual(withoutControlPlane, { allowedHosts: [], denyPrivateNetworks: true });
+
+  const fromPolicy = egressClaimAllowingControlPlane({ allowedHosts: [], denyPrivateNetworks: true }, core, false)!;
+  assert.equal(fromPolicy.denyPrivateNetworks, true);
+  assert.deepEqual(fromPolicy.privateNetworkAllowedHosts, ["core.example.com"]);
+  const closed = egressClaimAllowingControlPlane({ allowedHosts: [], denyAll: true }, core, false)!;
+  assert.deepEqual(closed, { allowedHosts: ["core.example.com"] });
+  assert.equal(egressDecision("core.example.com", closed).allow, true);
+  assert.equal(egressDecision("evil.com", closed).allow, false);
+  assert.deepEqual(egressClaimAllowingControlPlane({ allowedHosts: [], denyAll: true }, "", false), {
+    allowedHosts: [],
+    denyAll: true,
+  });
 });

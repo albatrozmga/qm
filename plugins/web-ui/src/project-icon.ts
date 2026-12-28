@@ -1,7 +1,8 @@
 import { html, nothing, render, type TemplateResult } from "lit";
 import { ref } from "lit/directives/ref.js";
 import { Shuffle } from "lucide";
-import { api, type ProjectIcon } from "./core-bridge";
+import { type ProjectIcon } from "./core-bridge";
+import { api } from "./core-fetch";
 import { EMOJI_ROWS, filterEmoji, type EmojiRow } from "./emoji-picker";
 import { icon } from "./icons";
 import { errMessage, swallow } from "../../chassis/src/errors";
@@ -21,6 +22,7 @@ const RECENT_KEY = "qm.projectIcon.recent";
 const RECENT_MAX = 16;
 
 let customEmoji: Record<string, string> | null = null;
+let customRows: readonly EmojiRow[] = [];
 let customLoad: Promise<void> | null = null;
 const customListeners = new Set<() => void>();
 
@@ -32,6 +34,9 @@ function loadCustomEmoji(): Promise<void> {
   customLoad ??= api<{ emoji?: Record<string, string> }>("/api/custom-emoji")
     .then((body) => {
       customEmoji = body.emoji ?? {};
+      customRows = Object.entries(customEmoji)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([n, url]) => ({ n, c: "", a: [], g: "Custom", url }));
     })
     .catch((e: unknown) => {
       console.error("custom emoji catalog failed to load", errMessage(e));
@@ -49,11 +54,20 @@ function customUrl(name: string): string | null {
   return customEmoji?.[name] ?? null;
 }
 
+export function customEmojiRows(): Promise<readonly EmojiRow[]> {
+  return loadCustomEmoji().then(() => customRows);
+}
+
+export function projectIconUrl(value: ProjectIcon): string | null {
+  if (value.kind === "emoji") return null;
+  return value.kind === "image" ? value.url : customUrl(value.name);
+}
+
 export function projectIconTpl(value: ProjectIcon | undefined, size = 16): TemplateResult | null {
   if (!value) return null;
   const style = `--project-icon-size:${size}px`;
   if (value.kind !== "emoji") {
-    const url = value.kind === "image" ? value.url : customUrl(value.name);
+    const url = projectIconUrl(value);
     return html`<span class="project-icon" style=${style} aria-hidden="true"
       >${url ? html`<img src=${url} alt="" draggable="false" />` : nothing}</span
     >`;
@@ -87,12 +101,6 @@ function standard(): PickerSection[] {
     }))
     .filter((section) => section.items.length);
   return standardSections;
-}
-
-function customRows(): EmojiRow[] {
-  return Object.keys(customEmoji ?? {})
-    .sort((a, b) => a.localeCompare(b))
-    .map((name) => ({ n: name, c: "", a: [], g: "Custom" }));
 }
 
 function customItem(name: string): PickerItem | null {
@@ -140,14 +148,11 @@ function rememberRecent(value: ProjectIcon): void {
 
 function sections(query: string): PickerSection[] {
   if (query.trim()) {
-    const hits = [
-      ...customItems(filterEmoji(customRows(), query)),
-      ...filterEmoji(EMOJI_ROWS, query).map(standardItem),
-    ];
+    const hits = [...customItems(filterEmoji(customRows, query)), ...filterEmoji(EMOJI_ROWS, query).map(standardItem)];
     return hits.length ? [{ label: "Results", items: hits }] : [];
   }
   const recent = readRecent().flatMap((value) => itemFor(value) ?? []);
-  const custom = customItems(customRows());
+  const custom = customItems(customRows);
   return [
     ...(recent.length ? [{ label: "Recent", items: recent }] : []),
     ...(custom.length ? [{ label: "Custom", items: custom }] : []),
@@ -159,6 +164,7 @@ interface PickerOptions {
   anchor: HTMLElement;
   current: ProjectIcon | undefined;
   onPick: (value: ProjectIcon | null) => Promise<string | null>;
+  onClose?: () => void;
 }
 
 interface PickerState extends PickerOptions {
@@ -180,6 +186,7 @@ export function openProjectIconPicker(options: PickerOptions): void {
   document.body.append(host);
   document.addEventListener("pointerdown", onOutside, true);
   window.addEventListener("resize", closeProjectIconPicker);
+  window.addEventListener("blur", focusLeft);
   onCustomEmojiLoaded(draw);
   void loadCustomEmoji();
   draw();
@@ -189,17 +196,29 @@ export function openProjectIconPicker(options: PickerOptions): void {
   });
 }
 
+function focusLeft(): void {
+  setTimeout(() => {
+    if (document.activeElement instanceof HTMLIFrameElement) dismiss(false);
+  });
+}
+
 function closeProjectIconPicker(): void {
+  dismiss(true);
+}
+
+function dismiss(refocus: boolean): void {
   if (!host) return;
   document.removeEventListener("pointerdown", onOutside, true);
   window.removeEventListener("resize", closeProjectIconPicker);
+  window.removeEventListener("blur", focusLeft);
   customListeners.delete(draw);
-  const anchor = state?.anchor;
+  const closed = state;
   render(nothing, host);
   host.remove();
   host = null;
   state = null;
-  if (anchor?.isConnected) anchor.focus({ preventScroll: true });
+  if (refocus && closed?.anchor.isConnected) closed.anchor.focus({ preventScroll: true });
+  closed?.onClose?.();
 }
 
 function onOutside(event: PointerEvent): void {
@@ -242,7 +261,7 @@ async function choose(value: ProjectIcon | null): Promise<void> {
 }
 
 function random(): void {
-  const pool = [...customItems(customRows()), ...standard().flatMap((section) => section.items)];
+  const pool = [...customItems(customRows), ...standard().flatMap((section) => section.items)];
   const pick = pool[Math.floor(Math.random() * pool.length)];
   if (pick) void choose(pick.icon);
 }
@@ -317,7 +336,7 @@ function draw(): void {
     html`<div
       class="project-icon-picker"
       role="dialog"
-      aria-label="Choose a project icon"
+      aria-label="Choose an icon"
       @keydown=${onKey}
       ${ref((el) => el && requestAnimationFrame(place))}
     >

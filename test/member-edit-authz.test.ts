@@ -27,6 +27,7 @@ const PRIV_MEMBER = "priv-member";
 const GROUP_MEMBER = "group-member";
 const PUB_MEMBER = "pub-member";
 const OUTSIDER = "outsider";
+const LIVE = { internalAudience: true, personAuthority: true } as const;
 
 const PRIV = "C-priv";
 const PUB = "C-pub";
@@ -149,10 +150,10 @@ test("skills: a private-channel member may edit + delete a shared skill; provena
   await deps.skills.review(planted.id, "system:test", []);
   await deps.skills.publish(planted.id);
   const app = createApp(deps as unknown as AppDeps);
-  const edited = await app.updateOwnedSkill(planted.id, PRIV_MEMBER, { description: "d2" }, { liveActor: true });
-  assert.ok(edited && edited !== "trigger_blocked", "a private-channel member edits the scope's skill");
+  const edited = await app.updateOwnedSkill(planted.id, PRIV_MEMBER, { description: "d2" }, LIVE);
+  assert.ok(edited && edited !== "authority_required", "a private-channel member edits the scope's skill");
   assert.equal((edited as { createdBy: string }).createdBy, OWNER, "createdBy is never rewritten on a member edit");
-  assert.equal(await app.deleteOwnedSkill({ principalId: PRIV_MEMBER, id: planted.id, liveActor: true }), "deleted");
+  assert.equal(await app.deleteOwnedSkill({ principalId: PRIV_MEMBER, id: planted.id, ...LIVE }), "deleted");
 });
 
 test("skills: a member editing a normal shared skill auto-republishes it (stays live)", async () => {
@@ -165,8 +166,8 @@ test("skills: a member editing a normal shared skill auto-republishes it (stays 
   await deps.skills.review(planted.id, "system:test", []);
   await deps.skills.publish(planted.id);
   const app = createApp(deps as unknown as AppDeps);
-  const edited = await app.updateOwnedSkill(planted.id, PRIV_MEMBER, { description: "d2" }, { liveActor: true });
-  assert.ok(edited && edited !== "trigger_blocked", "a private-channel member edits the scope's skill");
+  const edited = await app.updateOwnedSkill(planted.id, PRIV_MEMBER, { description: "d2" }, LIVE);
+  assert.ok(edited && edited !== "authority_required", "a private-channel member edits the scope's skill");
   assert.equal(
     (edited as { status: string }).status,
     "published",
@@ -191,7 +192,7 @@ test("skills: a member CANNOT resurrect an admin-archived shared skill via an in
   await deps.skills.archive(planted.id);
   const app = createApp(deps as unknown as AppDeps);
   assert.equal(
-    await app.updateOwnedSkill(planted.id, PRIV_MEMBER, { description: "resurrect" }, { liveActor: true }),
+    await app.updateOwnedSkill(planted.id, PRIV_MEMBER, { description: "resurrect" }, LIVE),
     null,
     "an archived skill is not a member's to edit",
   );
@@ -243,9 +244,11 @@ test("SOUL: a private-channel or group member may edit; a public-channel member 
   assert.equal(await app.managesScope(GROUP_MEMBER, groupScope), true, "group member may set the floor");
   assert.equal(await app.managesScope(PUB_MEMBER, pubScope), false, "public member may NOT set the floor");
   assert.equal(await app.managesScope(OUTSIDER, privScope), false, "a non-member may NOT");
-  assert.ok((await app.updateSoul(privScope, "be terse", PRIV_MEMBER, { allowSharedScope: true })) > 0);
-  assert.ok((await app.updateSoul(groupScope, "be kind", GROUP_MEMBER, { allowSharedScope: true })) > 0);
-  await assert.rejects(() => app.updateSoul(privScope, "x", PRIV_MEMBER), /not authorized/);
+  assert.ok((await app.updateSoul(privScope, "be terse", PRIV_MEMBER)) > 0);
+  assert.ok((await app.updateSoul(groupScope, "be kind", GROUP_MEMBER)) > 0);
+  await assert.rejects(() => app.updateSoul(pubScope, "x", PUB_MEMBER), /not authorized/);
+  await assert.rejects(() => app.updateSoul(privScope, "x", OUTSIDER), /not authorized/);
+  await assert.rejects(() => app.updateSoul(privScope, "x", PRIV_MEMBER, { botActor: true }), /not authorized/);
 });
 
 test("SOUL: shared-lock writers refresh fleet state before assigning the next version", async () => {
@@ -256,9 +259,9 @@ test("SOUL: shared-lock writers refresh fleet state before assigning the next ve
   const left = createApp(makeDeps({ config: leftConfig, advisoryLock: lock }) as unknown as AppDeps);
   const right = createApp(makeDeps({ config: rightConfig, advisoryLock: lock }) as unknown as AppDeps);
 
-  assert.equal(await left.updateSoul(privScope, "left", PRIV_MEMBER, { allowSharedScope: true }), 1);
+  assert.equal(await left.updateSoul(privScope, "left", PRIV_MEMBER), 1);
   assert.equal(rightConfig.soulVersion(privScope), 0, "the second core starts with a stale cache");
-  assert.equal(await right.updateSoul(privScope, "right", PRIV_MEMBER, { allowSharedScope: true }), 2);
+  assert.equal(await right.updateSoul(privScope, "right", PRIV_MEMBER), 2);
   assert.equal((await souls.get(privScope))?.version, 2);
   assert.equal((await souls.get(privScope))?.content, "right");
 });
@@ -268,12 +271,9 @@ test("SOUL: a durable write failure rejects and restores the live cache", async 
   const souls = failingPutMap<PersistedSoul>(control);
   const config = testConfigStore(ORG, { souls });
   const app = createApp(makeDeps({ config }) as unknown as AppDeps);
-  assert.equal(await app.updateSoul(privScope, "durable", PRIV_MEMBER, { allowSharedScope: true }), 1);
+  assert.equal(await app.updateSoul(privScope, "durable", PRIV_MEMBER), 1);
   control.fail = true;
-  await assert.rejects(
-    () => app.updateSoul(privScope, "cache only", PRIV_MEMBER, { allowSharedScope: true }),
-    /forced durable put failure/,
-  );
+  await assert.rejects(() => app.updateSoul(privScope, "cache only", PRIV_MEMBER), /forced durable put failure/);
   assert.equal(config.getSoul(privScope), "durable");
   assert.equal(config.soulVersion(privScope), 1);
 });
@@ -420,7 +420,7 @@ test("skills: an archive landing mid-edit is not overwritten by the edit", async
     return seen;
   };
   const app = createApp(deps as unknown as AppDeps);
-  assert.equal(await app.updateOwnedSkill(planted.id, PRIV_MEMBER, { description: "late" }, { liveActor: true }), null);
+  assert.equal(await app.updateOwnedSkill(planted.id, PRIV_MEMBER, { description: "late" }, LIVE), null);
   const after = await get(planted.id);
   assert.equal(after!.status, "archived");
   assert.equal(after!.manifest.description, "d");
@@ -441,6 +441,6 @@ test("skills: a person granted write on someone's skill may edit it", async () =
     grantedBy: OWNER,
     permission: "write",
   });
-  const edited = await app.updateOwnedSkill(planted.id, OUTSIDER, { description: "d2" }, { liveActor: true });
+  const edited = await app.updateOwnedSkill(planted.id, OUTSIDER, { description: "d2" }, LIVE);
   assert.equal(typeof edited === "object" && edited?.manifest.description, "d2");
 });

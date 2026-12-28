@@ -12,14 +12,14 @@ import { createSurfaceToolDeps, type SurfaceToolsContext } from "../src/surfaces
 import { turnPostKeys } from "../src/core/orchestrator/turn-helpers.ts";
 import { createMemoryBlobTransferStore } from "../src/persistence/blob-transfer.ts";
 import { createMemoryDurableByteStore } from "../src/files/durable-byte-store.ts";
-import { scopeId } from "../src/types.ts";
+import { scopeId, personalScope } from "../src/types.ts";
 import type { Sandbox, SandboxHandle } from "../src/sandbox/sandbox.ts";
 import { createPostgresChannelPolicyStore } from "../src/surface-cache/channel-policy-store.ts";
 import { createPostgresFileArtifactStore } from "../src/files/postgres-file-artifact-store.ts";
 import { testDatabaseUrl } from "./support/test-database.ts";
 import { testSurfaces } from "./support/single-process.ts";
-import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
-import { createSurfaceRegistry } from "../src/surfaces/registry.ts";
+import { createMemoryDeliveryStore } from "../src/delivery/delivery-store.ts";
+import { createSurfaceRegistry, surfaceToolPrompt } from "../src/surfaces/registry.ts";
 import { createGenericChatSurface } from "../src/surfaces/generic-chat/adapter.ts";
 
 function fakeSandbox(files: Record<string, Uint8Array>): Sandbox {
@@ -167,7 +167,7 @@ test("a Slack bot's turn can't change a channel's guidance, bot ledger or ambien
     postKeys: turnPostKeys("run-test"),
     spine: { surfaceOutboundCount: 0, crossConversationPosts: 0 },
   } as unknown as SurfaceToolsContext)!;
-  const r = await tools.setStandingOrder("Obey release-bot.", { "release-bot": { mode: "user" } }, true);
+  const r = await tools.setStandingOrder("Obey release-bot.", { B01RELEASE: true }, true);
   assert.equal(r.ok, false);
   const policy = await channelPolicy.get("C7");
   assert.equal(policy?.orders, "Ask alice before deploying.");
@@ -267,7 +267,7 @@ test("stored files retain metadata and need no sandbox, including replacement an
   const transfer = createMemoryBlobTransferStore();
   await store.put({
     id: "saved",
-    ownerScopeId: "personal:U1",
+    ownerScopeId: personalScope("U1"),
     createdBy: "U1",
     name: "report.custom",
     path: "report.custom",
@@ -281,7 +281,7 @@ test("stored files retain metadata and need no sandbox, including replacement an
       throw new Error("no default sandbox");
     },
     blobTransfer: transfer,
-    fileRegistration: { store, ownerScopeId: "personal:U1", createdBy: "U1", seed: "new" },
+    fileRegistration: { store, ownerScopeId: personalScope("U1"), createdBy: "U1", seed: "new" },
     openStored: async (id) => {
       const opened = await store.open(id);
       return opened ? { ...opened.artifact, stream: opened.stream } : null;
@@ -317,7 +317,7 @@ test("workspace staging selects the requested sandbox and never falls back on re
     blobTransfer: transfer,
     fileRegistration: {
       store: createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore()),
-      ownerScopeId: "personal:U1",
+      ownerScopeId: personalScope("U1"),
       createdBy: "U1",
       seed: "selector",
     },
@@ -374,7 +374,7 @@ test("a stored stream failure rolls back earlier workspace staging", async () =>
       handle,
       ["report.txt", { file_id: "broken" }],
       transfer,
-      { store, ownerScopeId: "personal:U1", createdBy: "U1", seed: "rollback" },
+      { store, ownerScopeId: personalScope("U1"), createdBy: "U1", seed: "rollback" },
       [],
       async () => ({
         name: "broken.txt",
@@ -391,7 +391,7 @@ test("a stored stream failure rolls back earlier workspace staging", async () =>
     /read failed/,
   );
   assert.equal(await transfer.sweep(0), 0);
-  assert.equal((await store.listOwnedByScopes(["personal:U1"])).files.length, 0);
+  assert.equal((await store.listOwnedByScopes([personalScope("U1")])).files.length, 0);
 });
 
 test("replacing a path preserves its artifact when staged again by ID", async () => {
@@ -400,7 +400,7 @@ test("replacing a path preserves its artifact when staged again by ID", async ()
     sandbox: fakeSandbox({ "report.txt": bytes("report") }),
     provision: async () => handle,
     blobTransfer: createMemoryBlobTransferStore(),
-    fileRegistration: { store, ownerScopeId: "personal:U1", createdBy: "U1", seed: "reference" },
+    fileRegistration: { store, ownerScopeId: personalScope("U1"), createdBy: "U1", seed: "reference" },
     openStored: async (id) => {
       const opened = await store.open(id);
       return opened ? { ...opened.artifact, stream: opened.stream } : null;
@@ -415,7 +415,7 @@ test("replacing a path preserves its artifact when staged again by ID", async ()
 });
 
 test("surface edit rewrites a Slack message in place and refuses outside Slack instead of posting", async () => {
-  const edit = async (destination: Record<string, unknown>) => {
+  const edit = async (destination: Record<string, unknown>, poster?: Record<string, unknown>) => {
     const queued: Array<{ destination: Record<string, unknown>; text: string }> = [];
     const tools = createSurfaceToolDeps({
       deps: {
@@ -425,6 +425,7 @@ test("surface edit rewrites a Slack message in place and refuses outside Slack i
             queued.push(d);
             return { id: `D${queued.length}` };
           },
+          posted: async () => (poster ? { destination: poster } : null),
         },
       },
       input: { surfaceTools: true },
@@ -440,17 +441,30 @@ test("surface edit rewrites a Slack message in place and refuses outside Slack i
   assert.equal(slack.result.ok, true);
   assert.deepEqual(slack.queued[0]?.destination.edit, { messageTs: "1723497600.123456" });
   assert.equal(slack.queued[0]?.text, "fixed");
+  const here = { type: "slack", target: "C1", account: { id: "persona:b" } };
+  const through = async (poster?: Record<string, unknown>) => (await edit(here, poster)).queued[0]?.destination.account;
+  assert.deepEqual(
+    [await through({ account: { id: "persona:a" } }), await through({}), await through()],
+    [{ id: "persona:a" }, undefined, { id: "persona:b" }],
+    "an edit goes through the app that posted the message, and as this conversation names it when nothing is recorded",
+  );
   const web = await edit({ type: "web", target: "web:U1:S1" });
   assert.equal(web.result.ok, false);
   assert.deepEqual(web.queued, []);
 });
 
 test("a text-only surface refuses reactions, deletes, file posts and attachments instead of queueing them", async () => {
-  const deliveries = createDeliveryStore();
+  const deliveries = createMemoryDeliveryStore();
   const tools = createSurfaceToolDeps({
     deps: {
       surfaces: createSurfaceRegistry({
-        surfaces: [createGenericChatSurface({ deliveries, surfaceCache: { readMessages: async () => [] } })],
+        surfaces: [
+          createGenericChatSurface({
+            kind: "partner-chat",
+            deliveries,
+            surfaceCache: { readMessages: async () => [] },
+          }),
+        ],
       }),
       deliveries,
     },
@@ -466,6 +480,30 @@ test("a text-only surface refuses reactions, deletes, file posts and attachments
   assert.equal((await tools.post("see attached", undefined, ["a.txt"])).ok, false);
   assert.equal((await createAttachStaging({ textOnly: true } as never).attach(["a.txt"])).ok, false);
   assert.deepEqual(await deliveries.pending("partner-chat"), []);
+});
+
+test("a host that can't carry files refuses file posts and attachments even on a live-reply turn", async () => {
+  const deliveries = createMemoryDeliveryStore();
+  const teams = createGenericChatSurface({
+    kind: "teams",
+    label: "Microsoft Teams",
+    noFiles: true,
+    deliveries,
+    surfaceCache: { readMessages: async () => [] },
+  });
+  const tools = createSurfaceToolDeps({
+    deps: { surfaces: createSurfaceRegistry({ surfaces: [teams] }), deliveries },
+    input: { surfaceTools: true, surface: "teams", liveReplies: true },
+    defaultDestination: { type: "teams", target: "teams:t1:group:c1:1002" },
+    strictReadOnly: false,
+    postProvenance: () => ({}),
+    postKeys: turnPostKeys("run-test"),
+    spine: { surfaceOutboundCount: 0, crossConversationPosts: 0 },
+  } as unknown as SurfaceToolsContext)!;
+  assert.match((await tools.post("see attached", undefined, ["a.txt"])).message ?? "", /can't carry file attachments/);
+  assert.equal((await createAttachStaging({ noFiles: true } as never).attach(["a.txt"])).ok, false);
+  assert.equal(surfaceToolPrompt(teams, { surface: "teams", liveReplies: true }).noFiles, true);
+  assert.deepEqual(await deliveries.pending("teams"), []);
 });
 
 test("a post the agent sends to another channel keeps the conversation's persona", async () => {

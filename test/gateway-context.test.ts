@@ -41,8 +41,8 @@ test("gateway only (no surface-provided context) still names the gateway", () =>
 });
 
 test("web gateway keeps scheduled deliveries in the web conversation by default", () => {
-  const out = renderGatewayContext("web", undefined, "ada");
-  assert.match(out, /^Web DM with ada\.$/m);
+  const out = renderGatewayContext("web", undefined, "ada", "QM app");
+  assert.match(out, /^QM app DM with ada\.$/m);
   assert.match(out, /post back here/);
 });
 
@@ -115,10 +115,10 @@ test("a DM names the person by the name stored at sign-in, then by email, never 
   };
   await users.setDisplayName("oidc:issuer:ada", "Ada Founder");
   const named = await dmWith("oidc:issuer:ada");
-  assert.match(named, /^Web DM with Ada Founder\.$/m);
+  assert.match(named, /^QM app DM with Ada Founder\.$/m);
   assert.doesNotMatch(named, /oidc:issuer:ada\./);
-  assert.match(await dmWith("grace@example.com"), /^Web DM with grace@example\.com\.$/m);
-  assert.match(await dmWith("oidc:issuer:nobody"), /^Web DM with Unknown person\.$/m);
+  assert.match(await dmWith("grace@example.com"), /^QM app DM with grace@example\.com\.$/m);
+  assert.match(await dmWith("oidc:issuer:nobody"), /^QM app DM with Unknown person\.$/m);
 });
 
 test("web prompt tells cron creators to use a real notification destination", async () => {
@@ -134,7 +134,7 @@ test("web prompt tells cron creators to use a real notification destination", as
   assert.doesNotMatch(res.reply ?? "", /cannot receive future external notifications/);
 });
 
-test("triggered destination turns tell the agent to return the deliverable, not self-send it", async () => {
+test("automated destination turns tell the agent to return the deliverable, not self-send it", async () => {
   const { app } = freshApp();
   const res = await app.turn({
     surface: "cron",
@@ -158,8 +158,8 @@ test("triggered destination turns tell the agent to return the deliverable, not 
 });
 
 test("a web turn's default delivery destination is its own web session", async () => {
-  const { deliveryCandidatesFor } = await import("../src/core/orchestrator/turn-helpers.ts");
-  const delivery = deliveryCandidatesFor(
+  const { candidateDestinationsFor } = await import("../src/core/orchestrator/turn-helpers.ts");
+  const delivery = candidateDestinationsFor(
     { surface: "web", deliveryTarget: "web:session-1" },
     scopeId("personal", "a@example.com"),
   );

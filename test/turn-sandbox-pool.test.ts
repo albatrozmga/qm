@@ -2,8 +2,9 @@ import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { createTurnSandboxes, type TurnSandboxContext } from "../src/core/orchestrator/sandboxes.ts";
 import type { ProvisionOptions, Sandbox, SandboxHandle, TeardownOptions } from "../src/sandbox/sandbox.ts";
+import { personalScope } from "../src/types.ts";
 
-const OWN = "personal:alice";
+const OWN = personalScope("alice");
 
 function fixture(
   over: {
@@ -13,9 +14,12 @@ function fixture(
     botActor?: true;
     external?: true;
     defaultOwners?: string[];
+    reviewGate?: true;
+    gateFails?: true;
   } = {},
 ) {
   const provisions: Array<ProvisionOptions | undefined> = [];
+  const installs: string[] = [];
   const teardowns: Array<[string, TeardownOptions]> = [];
   const tornDown: SandboxHandle[] = [];
   const failNext: Array<Error> = [];
@@ -47,6 +51,15 @@ function fixture(
     async removeDir() {},
     async listDir() {
       return [];
+    },
+    async run(handle: SandboxHandle) {
+      installs.push(handle.id);
+      return {
+        stdout: "",
+        stderr: over.gateFails ? "read-only home" : "",
+        code: over.gateFails ? 1 : 0,
+        timedOut: false,
+      };
     },
   };
   const holdFailures = new Set<string>();
@@ -109,10 +122,11 @@ function fixture(
     memoryScopeId: OWN,
     transferId: "t",
     turnSessionKey: "s",
-    connectorEnv: {},
+    connectorEnv: over.reviewGate ? { AGENT_API_TOKEN: "turn", AUTO_PILOT_REVIEW_TOKEN: "review" } : {},
     egressTokenForPolicy: async () => undefined,
     openResourceAccess: true,
     visibleSkillsForTurn: async () => [],
+    reviewGate: over.reviewGate === true,
   } as unknown as TurnSandboxContext);
   const released = () => Object.fromEntries(teardowns);
   return {
@@ -120,6 +134,7 @@ function fixture(
     resource,
     notePersonUse: sandboxResources.notePersonUse,
     provisions,
+    installs,
     teardowns,
     tornDown,
     released,
@@ -357,4 +372,34 @@ test("concurrent opens of a background job's own computer share one provision", 
   ]);
   assert.equal(a, b);
   assert.equal(f.provisions.length, 1);
+});
+
+test("with the review gate on, every computer a turn opens gets the gate, and one that cannot take it does not open", async () => {
+  const f = fixture({ reviewGate: true });
+  const shared = { resource: f.resource("shared", "channel:elsewhere"), crossScope: true };
+  const opened = [
+    await f.turn.provision(),
+    await f.turn.provisionResource("other"),
+    await f.turn.provisionScratch(),
+    await f.turn.provisionResource(shared as never),
+  ];
+  assert.deepEqual(
+    f.installs,
+    opened.map((handle) => handle.id),
+  );
+  assert.deepEqual(
+    f.provisions.map((opts) => [opts?.env?.GIT_CONFIG_VALUE_0, opts?.env?.AUTO_PILOT_REVIEW_TOKEN]),
+    opened.map(() => ["~/.auto-pilot/hooks", "review"]),
+  );
+  assert.equal(f.provisions.at(-1)?.env?.AGENT_API_TOKEN, undefined);
+
+  const off = fixture();
+  await off.turn.provision();
+  await off.turn.provisionScratch();
+  assert.deepEqual(off.installs, []);
+  assert.ok(off.provisions.every((opts) => !opts?.env?.GIT_CONFIG_COUNT));
+
+  const broken = fixture({ reviewGate: true, gateFails: true });
+  await assert.rejects(broken.turn.provision(), (error: Error) => error.message.includes("read-only home"));
+  await assert.rejects(broken.turn.provisionScratch(), (error: Error) => error.message.includes("read-only home"));
 });

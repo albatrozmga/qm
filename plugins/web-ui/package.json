@@ -9,10 +9,11 @@
   },
   "scripts": {
     "build": "vite build",
-    "test": "node --test \"test/**/*.test.ts\"",
+    "test": "node --test --test-global-setup=test/vite-server.ts \"test/**/*.test.ts\"",
     "typecheck": "tsrs -p tsconfig.json --noEmit && tsrs -p tsconfig.test.json --noEmit"
   },
   "dependencies": {
+    "@codemirror/commands": "6.11.2",
     "@codemirror/language": "6.12.4",
     "@codemirror/language-data": "6.5.2",
     "@codemirror/search": "6.7.2",
@@ -26,6 +27,8 @@
     "@mariozechner/mini-lit": "^0.2.0",
     "@sentry/browser": "10.75.0",
     "@tanstack/ai-client": "0.31.1",
+    "d3-scale": "4.0.2",
+    "d3-shape": "3.2.0",
     "date-fns": "^4.4.0",
     "dockview-core": "^7.0.4",
     "dompurify": "^3.4.17",
@@ -38,9 +41,11 @@
     "marked": "^18.0.5",
     "mermaid": "^12.0.0",
     "morphdom": "2.7.8",
-    "papaparse": "5.7.0"
+    "papaparse": "5.7.1"
   },
   "devDependencies": {
+    "@types/d3-scale": "4.0.9",
+    "@types/d3-shape": "3.2.0",
     "@types/jsdom": "^28.0.3",
     "@types/node": "^24.0.0",
     "@types/papaparse": "5.5.2",

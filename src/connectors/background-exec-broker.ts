@@ -1,11 +1,9 @@
 import type { ProcessSandbox, ProcessState, SandboxHandle } from "../sandbox/sandbox.ts";
 import type { JobStarter, ProcessRecord, ProcessRegistry, ProcessStatus } from "../processes/process-registry.ts";
 import type { ProcessCredentialFiles } from "../credentials/execute-files.ts";
-import { awaitProcessExit } from "../sandbox/await-process-exit.ts";
 import { pollProcess } from "../sandbox/process-poll.ts";
 import { ProcessSessionGoneError, redactCommand } from "../sandbox/exec-process-session.ts";
 import { CONFIG_DEFAULTS } from "../config.ts";
-import { createExactSecretValueMasker } from "../security/secret-masking.ts";
 import { withCleanup } from "../util/errors.ts";
 import { SandboxAccessError } from "../sandbox/sandbox-resources.ts";
 
@@ -63,7 +61,7 @@ export interface BackgroundWriteResult {
 
 export interface BackgroundCredentials {
   env: Record<string, string>;
-  secrets: readonly string[];
+  mask: (text: string) => string;
   files?: ProcessCredentialFiles;
   release?: () => Promise<void>;
 }
@@ -92,6 +90,7 @@ const DEFAULT_TTL_MAX_MS = CONFIG_DEFAULTS.backgroundJobTtlMaxSec * 1000;
 const DEFAULT_MAX_BYTES = 64 * 1024;
 const DEFAULT_TERM_GRACE_MS = 2_000;
 const DEFAULT_KILL_GRACE_MS = 1_000;
+export const BACKGROUND_LIST_LIMIT = 50;
 
 export function createBackgroundBroker(deps: BackgroundExecBrokerDeps): BackgroundExecBroker {
   const POLL_MS = deps.pollMs ?? 5_000;
@@ -175,7 +174,7 @@ export function createBackgroundBroker(deps: BackgroundExecBrokerDeps): Backgrou
 
       let launched = false;
       try {
-        const mask = createExactSecretValueMasker(credentials?.secrets ?? []);
+        const mask = credentials?.mask ?? ((text: string) => text);
         const register = async (id: string): Promise<void> => {
           launched = true;
           await deps.registry.register({
@@ -272,17 +271,22 @@ export function createBackgroundBroker(deps: BackgroundExecBrokerDeps): Backgrou
         handle = await deps.provisionSandbox(rec.sandboxId);
       }
       await deps.sandbox.signalProcess(handle, processId, signal);
-      let status = await awaitProcessExit(deps.sandbox, handle, processId, termGraceMs);
+      let { status } = await pollProcess(deps.sandbox, handle, processId, { deadlineMs: termGraceMs, collect: false });
       if (status.state !== "exited" && signal !== "KILL") {
         await deps.sandbox.signalProcess(handle, processId, "KILL");
-        status = await awaitProcessExit(deps.sandbox, handle, processId, killGraceMs);
+        ({ status } = await pollProcess(deps.sandbox, handle, processId, { deadlineMs: killGraceMs, collect: false }));
       }
       if (status.state === "exited") await exited(handle, processId);
       return { processId, status, stopped: status.state === "exited" };
     },
 
     async list(): Promise<BackgroundJobSummary[]> {
-      const jobs = (await deps.registry.listByScope(deps.scopeId)).filter((r) => r.kind === "background");
+      if (!deps.starter) throw new Error("listing background jobs needs the starting turn's tenant");
+      const jobs = await deps.registry.backgroundJobsFor(
+        deps.starter.tenant,
+        { scopeId: deps.scopeId, sessionRef: deps.sessionRef },
+        BACKGROUND_LIST_LIMIT + 1,
+      );
       const usable = await Promise.all(
         jobs.map((r) =>
           (deps.assertComputerUsable?.(r.sandboxId) ?? Promise.resolve()).then(

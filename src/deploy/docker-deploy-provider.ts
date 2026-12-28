@@ -2,6 +2,7 @@ import type { PublishedApp, AppVersion } from "./deploy-store.ts";
 import type { DeployEndpoint, DeployProvider } from "./deploy-provider.ts";
 import {
   dockerContainerNetworks,
+  dockerPublishedPort,
   ensureDockerNetwork,
   spawnDockerExec,
   type DockerExec,
@@ -64,14 +65,6 @@ export function createDockerDeployProvider(opts: DockerDeployProviderOptions = {
   const network = (d: PublishedApp) => `${name(d)}-net`;
   const dataVolume = (d: PublishedApp) => `agent-deploy-data-${d.id}`;
   const exists = async (d: PublishedApp): Promise<boolean> => (await dockerContainerNetworks(dexec, name(d))) !== null;
-  const publishedPort = async (container: string): Promise<number | null> => {
-    const r = await dexec(["port", container, `${APP_PORT}/tcp`]);
-    if (r.code !== 0 && /no public port|no such container/i.test(r.stderr)) return null;
-    const port = Number(/^127\.0\.0\.1:(\d+)$/m.exec(r.stdout)?.[1]);
-    if (r.code !== 0 || !(port > 0))
-      throw new Error(`docker port ${container} failed: ${(r.stderr || r.stdout).trim()}`);
-    return port;
-  };
 
   return {
     profile: { managedScaleToZero: false, dataDir: DATA_DIR },
@@ -123,13 +116,8 @@ export function createDockerDeployProvider(opts: DockerDeployProviderOptions = {
           windowSec: APP_READY_WINDOW_SEC,
           report: appReporter(opts.onError, d, version.env),
         });
-        const port = await publishedPort(name(d));
-        if (port === null) {
-          const logs = await dexec(["logs", "--tail", "50", name(d)]);
-          throw new Error(
-            `deploy has no host port published for ${APP_PORT} (app files are read-only; write runtime state under $DATA_DIR=${DATA_DIR}): ${`${logs.stdout}${logs.stderr}`.trim()}`,
-          );
-        }
+        const port = await dockerPublishedPort(dexec, name(d), APP_PORT);
+        if (port === null) throw new Error(`deploy has no host port published for ${APP_PORT}`);
         return { host: "127.0.0.1", port };
       } catch (e) {
         await dexec(["rm", "-f", name(d)]);
@@ -153,7 +141,7 @@ export function createDockerDeployProvider(opts: DockerDeployProviderOptions = {
       if (!(await exists(d))) return null;
       const report = appReporter(opts.onError, d, version.env);
       if (await appGone(execIn(d), { appPort: APP_PORT, report })) return null;
-      const port = await publishedPort(name(d));
+      const port = await dockerPublishedPort(dexec, name(d), APP_PORT);
       if (port === null) return null;
       checked.set(checkKey(d.id, port), true);
       return { host: "127.0.0.1", port };

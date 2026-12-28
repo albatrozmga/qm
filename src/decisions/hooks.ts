@@ -2,7 +2,6 @@ import { marked } from "marked";
 import type { ReplyVerdict } from "../agent/agent.ts";
 import type { AuditLog } from "../audit/audit-log.ts";
 import {
-  asError,
   classifierKey,
   expandPersonaRule,
   hasWildcardPersona,
@@ -16,10 +15,13 @@ import {
 import type { DecisionStore } from "./store.ts";
 import type { PersonaSummary } from "../personas/persona-store.ts";
 import type { ScopeId } from "../types.ts";
-import { swallowAs } from "../util/errors.ts";
+import { asError, swallowAs } from "../util/errors.ts";
 import type { Tenant } from "../tenants/context.ts";
 
 const HOOK_TIMEOUT_MS = 5_000;
+
+export const hookSignal = (turn: Pick<DecisionTurn, "cancel">, ms = HOOK_TIMEOUT_MS): AbortSignal =>
+  AbortSignal.any([AbortSignal.timeout(ms), ...(turn.cancel ? [turn.cancel] : [])]);
 
 export function turnStartState(turn: {
   input: string;
@@ -98,6 +100,23 @@ export interface DecisionTurn {
   cancel?: AbortSignal;
 }
 
+export function auditDecision(audit: AuditLog, hook: DecisionHook, result: DecisionResult, turn: DecisionTurn): void {
+  audit.record(turn.tenant, {
+    at: Date.now(),
+    principalId: turn.actorId ?? "system",
+    action: "decision.classify",
+    resource: result.ruleId,
+    scopeLabel: turn.scopeLabel,
+    status: result.error ? "error" : result.action,
+    detail: JSON.stringify({
+      hook,
+      ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
+      ...(turn.runId ? { runId: turn.runId } : {}),
+      ...result,
+    }),
+  });
+}
+
 export function createDecisionHooks(
   store: DecisionStore | undefined,
   backend: DecisionBackend,
@@ -106,7 +125,7 @@ export function createDecisionHooks(
 ) {
   const run = async (rules: readonly DecisionRule[], hook: DecisionHook, state: string, turn: DecisionTurn) => {
     if (!rules.length) return [];
-    const signal = AbortSignal.any([AbortSignal.timeout(HOOK_TIMEOUT_MS), ...(turn.cancel ? [turn.cancel] : [])]);
+    const signal = hookSignal(turn);
     let active = rules;
     let failed: DecisionResult[] = [];
     if (rules.some(hasWildcardPersona)) {
@@ -121,21 +140,7 @@ export function createDecisionHooks(
     }
     const { results } = await runHook(turn.tenant, active, hook, state, backend, signal);
     results.push(...failed);
-    for (const result of results)
-      audit.record(turn.tenant, {
-        at: Date.now(),
-        principalId: turn.actorId ?? "system",
-        action: "decision.classify",
-        resource: result.ruleId,
-        scopeLabel: turn.scopeLabel,
-        status: result.error ? "error" : result.action,
-        detail: JSON.stringify({
-          hook,
-          ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
-          ...(turn.runId ? { runId: turn.runId } : {}),
-          ...result,
-        }),
-      });
+    for (const result of results) auditDecision(audit, hook, result, turn);
     const confidence = (r: DecisionResult) => (r.error ? -1 : (r.probabilities[r.option] ?? 0));
     return results.filter((r) => r.mode === "enforce").sort((a, b) => confidence(b) - confidence(a));
   };
