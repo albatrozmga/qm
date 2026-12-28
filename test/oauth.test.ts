@@ -167,7 +167,7 @@ test("google company-slot exchange verifies the id_token hosted domain server-si
         accountType: "company",
         fetchImpl: respondWith({ access_token: "at" }),
       }),
-    /returned no id_token/,
+    /not in the example\.com workspace/,
   );
 
   const personal = await exchangeCode("google", "c", "https://app/cb", {

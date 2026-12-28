@@ -3,7 +3,7 @@ import { createEnvSecretSource, type SecretSource } from "../credentials/secret-
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { decodeJwt } from "jose";
 import { mintSignedPayload, verifySignedPayload } from "../auth/signed-token.ts";
-import { reportFailureAs } from "../util/errors.ts";
+import { reportFailureAs, swallow } from "../util/errors.ts";
 import { isObj } from "../util/objects.ts";
 import { perTenant } from "../tenants/cache.ts";
 import { publicFetch } from "../util/network.ts";
@@ -178,43 +178,43 @@ function makeTokenAdapters(opts: {
 
 const { exchange: defaultExchange, refresh: defaultRefresh } = makeTokenAdapters({});
 
-function companyAccountExchange(check: {
-  label: string;
-  claim: string;
-  expected: (args: OAuthAdapterArgs) => string | undefined;
-  boundary: string;
-}): OAuthExchangeAdapter {
-  return async (args) => {
-    const { hosts, token, raw } = await defaultExchange(args);
-    const expected = check.expected(args);
-    if (expected) {
-      if (typeof raw?.id_token !== "string")
-        throw new Error(
-          `${check.label} returned no id_token, so the account cannot be shown to be in the ${expected} ${check.boundary}: the client's scopes must include openid`,
-        );
-      const actual = decodeJwt(raw.id_token)[check.claim];
-      if (typeof actual !== "string" || actual.toLowerCase() !== expected.toLowerCase())
-        throw new Error(
-          `connected account (${check.claim}: ${actual ?? "none"}) is not in the ${expected} ${check.boundary} — pick your company ${check.label} account`,
-        );
+const googleExchange: OAuthExchangeAdapter = async (args) => {
+  const { client, accountType } = args;
+  const { hosts, token, raw } = await defaultExchange(args);
+  if (accountType === "company" && client.hostedDomain) {
+    const idToken = typeof raw?.id_token === "string" ? raw.id_token : "";
+    let claims: Record<string, unknown> | undefined;
+    try {
+      if (idToken) claims = decodeJwt(idToken);
+    } catch (e) {
+      swallow("google id_token decode", e);
     }
-    return { hosts, token };
-  };
-}
+    const hd = typeof claims?.hd === "string" ? claims.hd : "";
+    if (hd.toLowerCase() !== client.hostedDomain.toLowerCase()) {
+      throw new Error(
+        `connected account is not in the ${client.hostedDomain} workspace — pick your company Google account`,
+      );
+    }
+  }
+  return { hosts, token };
+};
 
-const googleExchange = companyAccountExchange({
-  label: "Google",
-  claim: "hd",
-  expected: ({ client, accountType }) => (accountType === "company" ? client.hostedDomain : undefined),
-  boundary: "workspace",
-});
-
-const microsoftExchange = companyAccountExchange({
-  label: "Microsoft",
-  claim: "tid",
-  expected: ({ client, accountType }) => (accountType === "personal" ? undefined : client.tenantId),
-  boundary: "tenant",
-});
+const microsoftExchange: OAuthExchangeAdapter = async (args) => {
+  const { client, accountType } = args;
+  const { hosts, token, raw } = await defaultExchange(args);
+  if (accountType !== "personal" && client.tenantId) {
+    if (typeof raw?.id_token !== "string")
+      throw new Error(
+        `Microsoft returned no id_token, so the account cannot be shown to be in the ${client.tenantId} tenant: the client's scopes must include openid`,
+      );
+    const { tid } = decodeJwt(raw.id_token);
+    if (typeof tid !== "string" || tid.toLowerCase() !== client.tenantId.toLowerCase())
+      throw new Error(
+        `connected account (tid: ${tid ?? "none"}) is not in the ${client.tenantId} tenant — pick your company Microsoft account`,
+      );
+  }
+  return { hosts, token };
+};
 
 const github = makeTokenAdapters({ acceptJson: true, rejectErrorBody: true, label: "github" });
 
