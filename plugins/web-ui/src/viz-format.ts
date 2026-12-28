@@ -7,7 +7,7 @@ export interface FormatSpec {
 
 export interface Formatter {
   full(value: number): string;
-  axis(value: number): string;
+  axis(ticks: number[]): string[];
 }
 
 export function parseFormat({ format, currency, decimals, locale }: FormatSpec): FormatSpec {
@@ -23,11 +23,15 @@ export function formatter({ format = "number", currency, decimals, locale }: For
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals ?? fraction,
   });
-  const axis = new Intl.NumberFormat(locale, {
-    style,
-    currency,
-    maximumFractionDigits: 1,
-    ...(format === "percent" ? {} : { notation: "compact" }),
-  });
-  return { full: (value) => full.format(value), axis: (value) => axis.format(value) };
+  const axis = (ticks: number[], digits = 0): string[] => {
+    const compact = new Intl.NumberFormat(locale, {
+      style,
+      currency,
+      maximumFractionDigits: digits,
+      ...(format === "percent" ? {} : { notation: "compact" }),
+    });
+    const labels = ticks.map((tick) => compact.format(tick));
+    return new Set(labels).size === labels.length || digits === 20 ? labels : axis(ticks, digits + 1);
+  };
+  return { full: (value) => full.format(value), axis: (ticks) => axis(ticks) };
 }

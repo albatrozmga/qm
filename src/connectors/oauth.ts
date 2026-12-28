@@ -3,7 +3,7 @@ import { createEnvSecretSource, type SecretSource } from "../credentials/secret-
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { decodeJwt } from "jose";
 import { mintSignedPayload, verifySignedPayload } from "../auth/signed-token.ts";
-import { reportFailureAs, swallow } from "../util/errors.ts";
+import { reportFailureAs } from "../util/errors.ts";
 import { isObj } from "../util/objects.ts";
 import { perTenant } from "../tenants/cache.ts";
 import { publicFetch } from "../util/network.ts";
@@ -188,19 +188,15 @@ function companyAccountExchange(check: {
     const { hosts, token, raw } = await defaultExchange(args);
     const expected = check.expected(args);
     if (expected) {
-      const idToken = typeof raw?.id_token === "string" ? raw.id_token : "";
-      let claims: Record<string, unknown> | undefined;
-      try {
-        if (idToken) claims = decodeJwt(idToken);
-      } catch (e) {
-        swallow(`${check.label.toLowerCase()} id_token decode`, e);
-      }
-      const actual = claims?.[check.claim];
-      if (typeof actual !== "string" || actual.toLowerCase() !== expected.toLowerCase()) {
+      if (typeof raw?.id_token !== "string")
         throw new Error(
-          `connected account is not in the ${expected} ${check.boundary} — pick your company ${check.label} account`,
+          `${check.label} returned no id_token, so the account cannot be shown to be in the ${expected} ${check.boundary}: the client's scopes must include openid`,
         );
-      }
+      const actual = decodeJwt(raw.id_token)[check.claim];
+      if (typeof actual !== "string" || actual.toLowerCase() !== expected.toLowerCase())
+        throw new Error(
+          `connected account (${check.claim}: ${actual ?? "none"}) is not in the ${expected} ${check.boundary} — pick your company ${check.label} account`,
+        );
     }
     return { hosts, token };
   };

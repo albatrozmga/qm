@@ -25,7 +25,9 @@ function addDocumentStyles(): void {
 const EMPTY_CELLS = new Set(["", "-", "–", "—", "n/a", "n/d", "s/d"]);
 const emptyCell = (value: string): boolean => EMPTY_CELLS.has(value.toLowerCase());
 
-const NUMBER = /^([-−+]?)\s?(?:[A-Z]{0,3}\$|[€£])?\s?([-−+]?)(\d[\d.,]*)\s?%?$/;
+const AMOUNT = String.raw`([-−+]?)\s?(?:[A-Z]{0,3}\$|[€£])?\s?([-−+]?)(\d[\d.,]*)\s?%?$`;
+const NUMBER = new RegExp(`^${AMOUNT}`);
+const FORMULA = new RegExp(String.raw`^(?!${AMOUNT})[=+\-@\t\r]`);
 
 export function columnNumbers(values: string[]): number[] | null {
   const parts = values.map((value) => NUMBER.exec(value));
@@ -38,10 +40,11 @@ export function columnNumbers(values: string[]): number[] | null {
   );
   const sample = fractional ?? marked[0] ?? ".";
   const decimal = (sample[last(sample)] === ",") === Boolean(fractional) ? "," : ".";
-  return parts.map(([, sign, inner, digits]) => {
+  const numbers = parts.map(([, sign, inner, digits]) => {
     const number = Number(digits!.replaceAll(decimal === "," ? "." : ",", "").replace(",", "."));
     return /[-−]/.test(sign! + inner!) ? -number : number;
   });
+  return numbers.includes(NaN) ? null : numbers;
 }
 
 function cells(row: HTMLTableRowElement): string[] {
@@ -51,8 +54,6 @@ function cells(row: HTMLTableRowElement): string[] {
 function tableRows(table: HTMLTableElement): string[][] {
   return [...table.rows].map(cells);
 }
-
-const FORMULA = /^(?![-+]\s?(?:[A-Z]{0,3}\$|[€£])?\s?\d[\d.,]*%?$)[=+\-@\t\r]/;
 
 export class TableBlock extends LitElement {
   static styles = css`
@@ -68,12 +69,20 @@ export class TableBlock extends LitElement {
       display: flex;
       gap: 4px;
       opacity: 0;
+      pointer-events: none;
       transition: opacity 120ms;
       z-index: 1;
     }
     :host(:hover) .tools,
     :host(:focus-within) .tools {
       opacity: 1;
+      pointer-events: auto;
+    }
+    @media (hover: none) {
+      .tools {
+        opacity: 1;
+        pointer-events: auto;
+      }
     }
     button {
       font: 11px var(--app-font, system-ui);
@@ -84,8 +93,13 @@ export class TableBlock extends LitElement {
       padding: 2px 8px;
       cursor: pointer;
     }
-    button:hover,
-    button.copied {
+    button.copied > * {
+      display: none;
+    }
+    button.copied::after {
+      content: "Copied";
+    }
+    button:hover {
       color: var(--foreground, #0b0b0b);
     }
   `;
@@ -138,7 +152,7 @@ export class TableBlock extends LitElement {
           @click=${(event: Event) => void this.copy(event.currentTarget as HTMLButtonElement)}
           title="Copy as tab-separated text for spreadsheets"
         >
-          Copy
+          <span>Copy</span>
         </button>
         <button type="button" @click=${() => void this.download()} title="Download as CSV">CSV</button>
       </div>

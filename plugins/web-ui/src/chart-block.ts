@@ -33,7 +33,7 @@ const PLOT_HEIGHT = 270;
 const CHAR_WIDTH = 6.5;
 const PIE_SIZE = 240;
 
-const color = (index: number): string => `var(--s${index + 1})`;
+const color = (index: number): string => `var(--s${(index % PALETTE_SIZE) + 1})`;
 const isRound = (type: ChartType): boolean => type === "pie" || type === "donut";
 const clip = (label: string, length: number): string =>
   label.length > length ? `${label.slice(0, length - 1)}…` : label;
@@ -44,8 +44,7 @@ function parseChart(source: string): ChartSpec {
   if (!TYPES.includes(type)) throw new Error(`"type" must be one of ${TYPES.join(", ")}.`);
   if (!Array.isArray(raw.x) || raw.x.length === 0) throw new Error(`"x" must list at least one label.`);
   const x = raw.x.map(String);
-  if (!Array.isArray(raw.series) || raw.series.length === 0 || raw.series.length > PALETTE_SIZE)
-    throw new Error(`"series" must hold 1 to ${PALETTE_SIZE} series, one per color.`);
+  if (!Array.isArray(raw.series) || raw.series.length === 0) throw new Error(`"series" must hold at least one series.`);
   const series = raw.series.map(({ name, values }: { name?: unknown; values?: unknown }, index): Series => {
     if (!Array.isArray(values) || values.length !== x.length)
       throw new Error(`Series ${index + 1} needs exactly one value per "x" label.`);
@@ -57,8 +56,6 @@ function parseChart(source: string): ChartSpec {
     if (series.length !== 1) throw new Error("A pie or donut chart takes exactly one series.");
     if (series[0]!.values.some((value) => (value ?? 0) < 0))
       throw new Error("A pie or donut chart cannot show negative values.");
-    if (x.length > PALETTE_SIZE)
-      throw new Error(`A pie or donut chart shows at most ${PALETTE_SIZE} slices; fold the smallest into "Other".`);
   }
   return {
     ...parseFormat(raw),
@@ -145,27 +142,31 @@ export class ChartBlock extends LitElement {
     }
     figure {
       margin: 0;
-      padding: 12px 4px 4px;
-      font: 13px var(--app-font, system-ui);
+      padding: 12px 0 4px;
+      font-family: var(--app-font, system-ui);
+      font-size: max(
+        min(12px, calc(var(--chat-font-size) - 2px)),
+        calc((var(--chat-font-size) - 2px) * var(--text-scale))
+      );
       color: var(--ink);
     }
     .title {
       font-weight: 600;
-      font-size: 14px;
+      font-size: 1.08em;
     }
     .subtitle,
     .source,
     summary,
     .status {
       color: var(--ink-muted);
-      font-size: 12px;
+      font-size: 0.92em;
     }
     .legend {
       display: flex;
       flex-wrap: wrap;
       gap: 4px 14px;
       margin: 8px 0 4px;
-      font-size: 12px;
+      font-size: 0.92em;
       color: var(--ink-muted);
     }
     .legend span,
@@ -212,7 +213,7 @@ export class ChartBlock extends LitElement {
       border: 1px solid var(--rule);
       border-radius: 8px;
       padding: 6px 9px;
-      font-size: 12px;
+      font-size: 0.92em;
       line-height: 1.5;
       white-space: nowrap;
       box-shadow: 0 4px 14px rgb(0 0 0 / 0.12);
@@ -234,7 +235,7 @@ export class ChartBlock extends LitElement {
     }
     table {
       border-collapse: collapse;
-      font-size: 12px;
+      font-size: 0.92em;
       margin-top: 6px;
       font-variant-numeric: tabular-nums;
     }
@@ -250,7 +251,7 @@ export class ChartBlock extends LitElement {
     pre {
       max-height: 400px;
       overflow: auto;
-      font: 12px/1.5 monospace;
+      font: 0.92em/1.5 monospace;
       white-space: pre-wrap;
       overflow-wrap: anywhere;
     }
@@ -347,9 +348,10 @@ export class ChartBlock extends LitElement {
       .domain([Math.min(...reach), Math.max(...reach)])
       .nice(5);
     const ticks = value.ticks(5);
+    const tickLabels = format.axis(ticks);
     const groups = spec.stacked ? 1 : spec.series.length;
     const textWidth = (labels: string[]) => Math.max(...labels.map((label) => label.length)) * CHAR_WIDTH + 12;
-    const left = horizontal ? Math.min(width * 0.4, textWidth(spec.x)) : textWidth(ticks.map(format.axis));
+    const left = horizontal ? Math.min(width * 0.4, textWidth(spec.x)) : textWidth(tickLabels);
     const right = width - (horizontal ? 36 : 8);
     const top = horizontal ? 0 : 10;
     const bottom = horizontal ? spec.x.length * Math.max(24, groups * 14 + 10) : PLOT_HEIGHT;
@@ -362,19 +364,19 @@ export class ChartBlock extends LitElement {
     const middle = (i: number) => slot(i)! + step / 2;
     const every = horizontal ? 1 : Math.ceil(64 / step);
     return html`<svg viewBox="0 0 ${width} ${height}" role="img" aria-label=${this.summary(spec, format)}>
-      ${ticks.map((tick) =>
+      ${ticks.map((tick, i) =>
         horizontal
           ? svg`<line class="grid" x1=${value(tick)} x2=${value(tick)} y1=${top} y2=${bottom}></line>
-            <text class="axis-label" x=${value(tick)} y=${bottom + 18} text-anchor="middle">${format.axis(tick)}</text>`
+            <text class="axis-label" x=${value(tick)} y=${bottom + 18} text-anchor="middle">${tickLabels[i]}</text>`
           : svg`<line class="grid" x1=${left} x2=${right} y1=${value(tick)} y2=${value(tick)}></line>
-            <text class="axis-label" x=${left - 8} y=${value(tick) + 4} text-anchor="end">${format.axis(tick)}</text>`,
+            <text class="axis-label" x=${left - 8} y=${value(tick) + 4} text-anchor="end">${tickLabels[i]}</text>`,
       )}
       ${spec.type === "bar" ? this.bars(spans, spec, value, slot, groups) : this.lines(spans, spec, value, middle)}
       ${spec.x.map((label, i) => {
         if (i % every) return nothing;
         return horizontal
           ? svg`<text class="axis-label" x=${left - 8} y=${middle(i) + 4} text-anchor="end">${clip(label, Math.floor(left / CHAR_WIDTH))}</text>`
-          : svg`<text class="axis-label" x=${middle(i)} y=${bottom + 17} text-anchor="middle">${clip(label, 14)}</text>`;
+          : svg`<text class="axis-label" x=${middle(i)} y=${bottom + 17} text-anchor="middle">${clip(label, Math.floor((step * every) / CHAR_WIDTH))}</text>`;
       })}
       ${spec.x.map((_, i) =>
         horizontal
@@ -480,7 +482,7 @@ export class ChartBlock extends LitElement {
         )}
       ${
         spec.type === "donut"
-          ? svg`<text y="5" text-anchor="middle" style="font-size:15px;font-weight:600;fill:var(--ink)">${format.axis(total)}</text>`
+          ? svg`<text y="5" text-anchor="middle" style="font-size:15px;font-weight:600;fill:var(--ink)">${format.full(total)}</text>`
           : nothing
       }
     </svg>`;

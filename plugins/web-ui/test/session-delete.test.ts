@@ -55,6 +55,7 @@ test("Delete is offered only for the person's own ordinary web chats", async () 
   const kept = [
     row("main", "web:alex:main:personal"),
     row("inbox", "web:alex:inbox"),
+    row("home", "web:alex:direct"),
     row("app", "web:alex:app-edit:painel"),
     row("slack", "dm:D1", { surface: "slack" }),
     row("channel", "web:alex:room", { type: "channel", scopeId: "channel:C1" }),

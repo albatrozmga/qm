@@ -58,8 +58,6 @@ export class KpiBlock extends LitElement {
       --ink: var(--foreground, #0b0b0b);
       --ink-muted: var(--muted-foreground, #52514e);
       --rule: var(--border, #e4e3df);
-      --good: #0ca30c;
-      --critical: #d03b3b;
     }
     .grid {
       display: grid;
@@ -70,7 +68,11 @@ export class KpiBlock extends LitElement {
       border: 1px solid var(--rule);
       border-radius: 10px;
       padding: 12px 14px;
-      font: 13px var(--app-font, system-ui);
+      font-family: var(--app-font, system-ui);
+      font-size: max(
+        min(12px, calc(var(--chat-font-size) - 2px)),
+        calc((var(--chat-font-size) - 2px) * var(--text-scale))
+      );
       color: var(--ink);
       min-width: 0;
     }
@@ -78,10 +80,10 @@ export class KpiBlock extends LitElement {
     .status,
     summary {
       color: var(--ink-muted);
-      font-size: 12px;
+      font-size: 0.92em;
     }
     .value {
-      font-size: 20px;
+      font-size: 1.55em;
       font-weight: 600;
       line-height: 1.25;
       margin: 4px 0 2px;
@@ -93,15 +95,15 @@ export class KpiBlock extends LitElement {
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      font-size: 12px;
+      font-size: 0.92em;
       font-weight: 600;
       font-variant-numeric: tabular-nums;
     }
     .delta.good {
-      color: var(--good);
+      color: var(--success);
     }
     .delta.bad {
-      color: var(--critical);
+      color: var(--destructive);
     }
     .delta .note {
       font-weight: 400;
@@ -118,7 +120,7 @@ export class KpiBlock extends LitElement {
     pre {
       max-height: 400px;
       overflow: auto;
-      font: 12px/1.5 monospace;
+      font: 0.92em/1.5 monospace;
       white-space: pre-wrap;
       overflow-wrap: anywhere;
     }

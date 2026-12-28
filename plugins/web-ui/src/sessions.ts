@@ -1579,7 +1579,7 @@ function deletableChat(s: CoreSession): boolean {
     s.scopeId === appState.me?.personalScope &&
     surfaceOf(s) === "web" &&
     !s.parentSessionId &&
-    s.threadRef !== `web:${user}:inbox` &&
+    ![`web:${user}:inbox`, `web:${user}:direct`].includes(s.threadRef) &&
     !s.meetingId &&
     !appEditSlug(s.threadRef, user) &&
     !mainChatBot(s.threadRef, user)
