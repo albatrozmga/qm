@@ -178,59 +178,46 @@ test("google company-slot exchange verifies the id_token hosted domain server-si
   assert.equal(personal.token.accessToken, "at");
 });
 
-test("microsoft exchange verifies the id_token tenant server-side unless the account is personal", async () => {
+test("microsoft exchange verifies the id_token tenant server-side for every account type", async () => {
   const r = createSecretClientResolver(createEnvSecretSource({ ...env, MICROSOFT_TENANT_ID: "tenant-123" }));
-  const client = await r("microsoft", { accountType: "company" });
-  const idToken = (tid?: string) =>
-    ["h", Buffer.from(JSON.stringify({ sub: "1", ...(tid ? { tid } : {}) }), "utf8").toString("base64url"), "s"].join(
-      ".",
-    );
-  const respondWith =
-    (body: Record<string, unknown>): FetchLike =>
-    async () => ({ ok: true, status: 200, json: async () => body });
+  const client = await r("microsoft", {});
+  const exchange = (accountType: "default" | "personal" | "company", raw: Record<string, unknown>) =>
+    exchangeCode("microsoft", "c", "https://app/cb", {
+      client,
+      accountType,
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ access_token: "at", ...raw }) }),
+    });
+  const idToken = (tid: string) => `h.${Buffer.from(JSON.stringify({ tid })).toString("base64url")}.s`;
 
-  const ok = await exchangeCode("microsoft", "c", "https://app/cb", {
-    client,
-    accountType: "company",
-    fetchImpl: respondWith({ access_token: "at", id_token: idToken("tenant-123") }),
-  });
-  assert.equal(ok.token.accessToken, "at");
-  assert.deepEqual(ok.hosts, PROVIDERS.microsoft!.hosts);
-
-  await assert.rejects(
-    () =>
-      exchangeCode("microsoft", "c", "https://app/cb", {
-        client,
-        accountType: "company",
-        fetchImpl: respondWith({ access_token: "at", id_token: idToken("other-tenant") }),
-      }),
-    /not in the tenant-123 tenant/,
-  );
-  await assert.rejects(
-    () =>
-      exchangeCode("microsoft", "c", "https://app/cb", {
-        client,
-        fetchImpl: respondWith({ access_token: "at", id_token: idToken("other-tenant") }),
-      }),
-    /not in the tenant-123 tenant/,
-  );
-  await assert.rejects(
-    () =>
-      exchangeCode("microsoft", "c", "https://app/cb", {
-        client,
-        accountType: "company",
-        fetchImpl: respondWith({ access_token: "at" }),
-      }),
-    /returned no id_token/,
-  );
-
-  const personal = await exchangeCode("microsoft", "c", "https://app/cb", {
-    client: await r("microsoft", { accountType: "personal" }),
-    accountType: "personal",
-    fetchImpl: respondWith({ access_token: "at" }),
-  });
-  assert.equal(personal.token.accessToken, "at");
+  for (const accountType of ["default", "personal", "company"] as const) {
+    const ok = await exchange(accountType, { id_token: idToken("tenant-123") });
+    assert.equal(ok.token.accessToken, "at");
+    assert.deepEqual(ok.hosts, PROVIDERS.microsoft!.hosts);
+    await assert.rejects(exchange(accountType, { id_token: idToken("other") }), /not in the tenant-123 tenant/);
+    await assert.rejects(exchange(accountType, {}), /returned no id_token/);
+  }
 });
+
+for (const tenantId of ["tenant-123", undefined]) {
+  test(`microsoft signs in, exchanges and refreshes at ${tenantId ?? "/common when no tenant is set"}`, async () => {
+    const endpoint = `https://login.microsoftonline.com/${tenantId ?? "common"}/oauth2/v2.0`;
+    const resolveClient = createSecretClientResolver(createEnvSecretSource({ ...env, MICROSOFT_TENANT_ID: tenantId }));
+    const client = await resolveClient("microsoft", {});
+    const requested: string[] = [];
+    const raw = { access_token: "at", id_token: `h.${Buffer.from('{"tid":"tenant-123"}').toString("base64url")}.s` };
+    const fetchImpl: FetchLike = async (url) => {
+      requested.push(url);
+      return { ok: true, status: 200, json: async () => raw };
+    };
+    const signIn = authorizeUrl("microsoft", { redirectUri: "https://app/cb", state: "s", client });
+    assert.equal(signIn.split("?")[0], `${endpoint}/authorize`);
+    await exchangeCode("microsoft", "c", "https://app/cb", { client, fetchImpl });
+    const stored = { accessToken: "old", refreshToken: "rt" };
+    for (const accountType of ["default", "personal", "company"])
+      await makeRefresh({ resolveClient, fetchImpl })("graph.microsoft.com", stored, { accountType });
+    assert.deepEqual(requested, Array(4).fill(`${endpoint}/token`));
+  });
+}
 
 test("github refresh asks for JSON and surfaces GitHub's 200-with-error bodies", async () => {
   const good: FetchLike = async (url, init) => {
