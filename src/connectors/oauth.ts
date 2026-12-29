@@ -200,9 +200,9 @@ const googleExchange: OAuthExchangeAdapter = async (args) => {
 };
 
 const microsoftExchange: OAuthExchangeAdapter = async (args) => {
-  const { client, accountType } = args;
+  const { client } = args;
   const { hosts, token, raw } = await defaultExchange(args);
-  if (accountType !== "personal" && client.tenantId) {
+  if (client.tenantId) {
     if (typeof raw?.id_token !== "string")
       throw new Error(
         `Microsoft returned no id_token, so the account cannot be shown to be in the ${client.tenantId} tenant: the client's scopes must include openid`,
@@ -339,7 +339,7 @@ export const PROVIDERS: Record<string, OAuthProviderConfig> = {
         "Under API permissions, add the Microsoft Graph delegated permissions openid, offline_access, User.Read, Mail.ReadWrite, Mail.Send, Calendars.ReadWrite, Files.ReadWrite.All, Sites.Read.All and Tasks.ReadWrite.",
         "Choose Grant admin consent so people connect at sign-in without a consent prompt.",
         "Under Certificates & secrets, create a client secret, then paste the Application (client) ID + secret below.",
-        "Optionally set MICROSOFT_TENANT_ID to your directory (tenant) ID so only your organization's accounts connect, except connections explicitly marked personal.",
+        "Optionally set MICROSOFT_TENANT_ID to your directory (tenant) ID so only your organization's accounts connect. A single-tenant app registration requires it.",
       ],
       scopesRationale:
         "Mail.ReadWrite/Mail.Send back Outlook mail, Calendars.ReadWrite the calendar, Files.ReadWrite.All OneDrive and SharePoint files, Sites.Read.All SharePoint sites, Tasks.ReadWrite To Do; openid identifies the tenant, offline_access keeps the connection after the session ends.",
@@ -752,6 +752,12 @@ export async function openOAuthState(
   return parsed;
 }
 
+function atClientTenant(p: OAuthProviderConfig, { tenantId }: ResolvedClient): OAuthProviderConfig {
+  if (!tenantId) return p;
+  const pinned = (url: string) => url.replace("/common/", `/${encodeURIComponent(tenantId)}/`);
+  return { ...p, authUrl: pinned(p.authUrl), tokenUrl: pinned(p.tokenUrl) };
+}
+
 export function scopesFor(p: OAuthProviderConfig, client: ResolvedClient): string[] {
   return client.scopes ?? p.scopes;
 }
@@ -783,7 +789,7 @@ export function authorizeUrl(
   q.set(p.scopeParam ?? "scope", scopes.join(" "));
   for (const [k, v] of Object.entries(p.authParams ?? {})) q.set(k, v);
   if (accountType === "company" && opts.client.hostedDomain) q.set("hd", opts.client.hostedDomain);
-  return `${p.authUrl}?${q.toString()}`;
+  return `${atClientTenant(p, opts.client).authUrl}?${q.toString()}`;
 }
 
 export async function exchangeCode(
@@ -803,7 +809,7 @@ export async function exchangeCode(
   if (!p) throw new Error(`unknown OAuth provider: ${provider}`);
   const adapter = p.exchange ?? defaultExchange;
   return adapter({
-    provider: p,
+    provider: atClientTenant(p, opts.client),
     client: opts.client,
     code,
     redirectUri,
@@ -840,7 +846,7 @@ export function makeRefresh(opts: {
     const client = await opts.resolveClient(match.name, accountType ? { accountType } : {});
     const adapter = match.config.refresh ?? defaultRefresh;
     const fresh = await adapter({
-      provider: match.config,
+      provider: atClientTenant(match.config, client),
       client,
       token,
       redirectUri: "",
